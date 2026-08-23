@@ -23,6 +23,75 @@ A few things make up the stack:
 - **Fonts:** bundled KlokanTech Noto Sans SDF glyphs (OFL) — labels render even with no internet access
 - **Compositing:** sharp handles PNG encoding, the attribution overlay, and marker rasterization
 
+## What it renders
+
+The plainest possible request is just a center point and a zoom level, and
+it looks exactly like you'd expect a slippy-map screenshot to look:
+
+![Plain map centered on San Francisco](docs/images/plain.png)
+
+```bash
+curl -o plain.png "http://localhost:8080/static/-122.4194,37.7749,12/800x500"
+```
+
+Markers stack on top of that base render, positioned and auto-fit so both
+pins stay in frame with room to spare:
+
+![Two colored pin markers with labels A and B](docs/images/markers.png)
+
+```bash
+curl -g -o markers.png "http://localhost:8080/static/pin-l-A+e74c3c(-122.42,37.78),pin-s-B+2980b9(-122.40,37.76)/auto/800x500?padding=60"
+```
+
+That syntax scales to as many markers as a request needs — each one is
+just another comma-separated `pin-` term, still auto-fit to a single frame:
+
+![Five markers of varying sizes, colors, and labels, auto-fit to one frame](docs/images/multi-markers.png)
+
+```bash
+curl -g -o multi-markers.png "http://localhost:8080/static/pin-l-1+e74c3c(-122.4194,37.7749),pin-m-2+2980b9(-122.45,37.76),pin-m-3+27ae60(-122.39,37.79),pin-s+f39c12(-122.41,37.735),pin-s+8e44ad(-122.43,37.80)/auto/800x550?padding=50"
+```
+
+If the built-in pin style doesn't fit your brand, swap in any hosted image
+with `url-` instead — here it's Leaflet's default marker icon, fetched and
+composited in place of the built-in SVG pin:
+
+![Custom marker icon fetched from a URL](docs/images/custom-icon.png)
+
+```bash
+curl -g -o custom-icon.png "http://localhost:8080/static/url-https%3A%2F%2Funpkg.com%2Fleaflet%401.9.4%2Fdist%2Fimages%2Fmarker-icon.png(-122.4194,37.7749)/-122.4194,37.7749,16/500x400"
+```
+
+Overlays aren't limited to points. An encoded polyline draws a route across
+the base map the same way a directions API response would:
+
+![Encoded polyline route across northern California](docs/images/route.png)
+
+```bash
+curl -g -o route.png "http://localhost:8080/static/path-5+f44-0.7(_p~iF~ps|U_ulLnnqC_mqNvxq%60@)/auto/800x500?padding=80"
+```
+
+and a closed path with a fill color renders as a shaded polygon, useful for
+highlighting a region rather than a line:
+
+![Filled polygon overlay](docs/images/polygon.png)
+
+```bash
+curl -g -o polygon.png "http://localhost:8080/static/path-3+0a0-1+0a0-0.3(}~kvHmzrr@bA{K\`Ce@nApAhDC|DoIzCy@hA}@dDsGzAaJzBuLrERvD)/auto/700x550"
+```
+
+GeoJSON input works the same way, including
+[simplestyle-spec](https://github.com/mapbox/simplestyle-spec) properties
+like `marker-color` and `marker-symbol`, so a GeoJSON `Feature` can be
+handed straight to the service without translating it into the pin
+mini-syntax first:
+
+![GeoJSON Point rendered as a large labeled pin](docs/images/geojson.png)
+
+```bash
+curl -g -o geojson.png "http://localhost:8080/static/geojson(%7B%22type%22%3A%22Feature%22%2C%22geometry%22%3A%7B%22type%22%3A%22Point%22%2C%22coordinates%22%3A%5B-73.99%2C40.73%5D%7D%2C%22properties%22%3A%7B%22marker-color%22%3A%22%23e74c3c%22%2C%22marker-size%22%3A%22large%22%2C%22marker-symbol%22%3A%22B%22%7D%7D)/auto/700x500"
+```
+
 ## Getting started
 
 The fastest path to a rendered map uses the public OpenFreeMap tile
