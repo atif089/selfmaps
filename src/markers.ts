@@ -1,0 +1,99 @@
+import sharp from 'sharp';
+import { config } from './config';
+import { HttpError, Marker, MarkerSize } from './overlays';
+
+export interface MarkerImage {
+  id: string;
+  data: Buffer; // raw RGBA
+  width: number; // physical pixels
+  height: number;
+  pixelRatio: number;
+  anchor: 'bottom' | 'center';
+}
+
+const PIN_W = 27;
+const PIN_H = 41;
+const SCALES: Record<MarkerSize, number> = { s: 0.75, m: 1, l: 1.3 };
+
+function escapeXml(s: string): string {
+  return s.replace(/[<>&'"]/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function isDark(hex: string): boolean {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b < 150;
+}
+
+function pinSvg(color: string, label: string | undefined, w: number, h: number): string {
+  const fg = isDark(color) ? '#ffffff' : '#404040';
+  const inner = label
+    ? `<text x="13.5" y="17.5" font-family="DejaVu Sans, sans-serif" font-size="11" font-weight="bold" text-anchor="middle" fill="${fg}">${escapeXml(label)}</text>`
+    : `<circle cx="13.5" cy="13.5" r="4.5" fill="${fg}" fill-opacity="0.9"/>`;
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${PIN_W} ${PIN_H}">` +
+    `<path fill="${color}" stroke="#ffffff" stroke-width="1" d="M13.5 0.5C6.32 0.5 0.5 6.32 0.5 13.5c0 2.6.78 5.02 2.13 7.04L13.5 40.5l10.87-19.96A12.94 12.94 0 0 0 26.5 13.5C26.5 6.32 20.68 0.5 13.5 0.5z"/>` +
+    inner +
+    `</svg>`
+  );
+}
+
+async function rasterize(svg: string, w: number, h: number): Promise<Buffer> {
+  return sharp(Buffer.from(svg)).resize(w, h).ensureAlpha().raw().toBuffer();
+}
+
+async function fetchIcon(url: string, ratio: number): Promise<Omit<MarkerImage, 'id' | 'anchor'>> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      signal: AbortSignal.timeout(config.fetchTimeoutMs),
+      headers: { 'user-agent': 'selfmaps-static/1.0' },
+    });
+  } catch (e: any) {
+    throw new HttpError(422, `Failed to fetch marker icon ${url}: ${e.message}`);
+  }
+  if (!res.ok) throw new HttpError(422, `Marker icon ${url} returned HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > config.remoteIconMaxBytes) {
+    throw new HttpError(422, `Marker icon ${url} exceeds ${config.remoteIconMaxBytes} bytes`);
+  }
+  const img = sharp(buf, { limitInputPixels: 1024 * 1024 });
+  const meta = await img.metadata();
+  const width = Math.min(meta.width ?? 64, 256);
+  const height = Math.min(meta.height ?? 64, 256);
+  const data = await img.resize(width, height).ensureAlpha().raw().toBuffer();
+  return { data, width, height, pixelRatio: 1 };
+}
+
+/**
+ * Builds the deduplicated set of icon images needed by the request's markers
+ * and tags each marker (in place, via the returned map) with its image id.
+ */
+export async function buildMarkerImages(
+  markers: Marker[],
+  ratio: number
+): Promise<{ images: MarkerImage[]; iconIdFor: (m: Marker) => string }> {
+  const images = new Map<string, MarkerImage>();
+
+  const idFor = (m: Marker): string =>
+    m.kind === 'icon'
+      ? `icon-${Buffer.from(m.iconUrl!).toString('base64url').slice(0, 48)}`
+      : `pin-${m.size}-${m.color.slice(1)}-${m.label ?? ''}`;
+
+  for (const m of markers) {
+    const id = idFor(m);
+    if (images.has(id)) continue;
+    if (m.kind === 'icon') {
+      const img = await fetchIcon(m.iconUrl!, ratio);
+      images.set(id, { id, anchor: 'center', ...img });
+    } else {
+      const scale = SCALES[m.size];
+      const w = Math.round(PIN_W * scale * ratio);
+      const h = Math.round(PIN_H * scale * ratio);
+      const data = await rasterize(pinSvg(m.color, m.label, w, h), w, h);
+      images.set(id, { id, data, width: w, height: h, pixelRatio: ratio / 1, anchor: 'bottom' });
+    }
+  }
+  return { images: [...images.values()], iconIdFor: idFor };
+}
