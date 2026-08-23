@@ -1,0 +1,33 @@
+# Mode B — fully self-hosted. No external network needed at render time.
+#
+# 1. Generate vector tiles from an OpenStreetMap extract (Geofabrik area slug):
+#      AREA=monaco docker compose -f docker-compose.selfhosted.yml run --rm ingest
+#    (bigger areas: AREA=germany, AREA=north-america/us/california, ...)
+# 2. Start the API:
+#      docker compose -f docker-compose.selfhosted.yml up -d api
+services:
+  api:
+    build: .
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      TILES_URL: mbtiles:///data/tiles.mbtiles
+      POOL_SIZE: ${POOL_SIZE:-4}
+      MAX_DIM: ${MAX_DIM:-2048}
+      ALLOW_REMOTE_ICONS: ${ALLOW_REMOTE_ICONS:-false}
+    volumes:
+      - ./data:/data:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # One-shot tile builder (OpenMapTiles-compatible schema via Planetiler).
+  ingest:
+    image: ghcr.io/onthegomap/planetiler:latest
+    profiles: ["ingest"]
+    volumes:
+      - ./data:/data
+    command: ["--download", "--area=${AREA:-monaco}", "--output=/data/tiles.mbtiles", "--force"]
