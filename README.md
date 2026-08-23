@@ -92,6 +92,37 @@ mini-syntax first:
 curl -g -o geojson.png "http://localhost:8080/static/geojson(%7B%22type%22%3A%22Feature%22%2C%22geometry%22%3A%7B%22type%22%3A%22Point%22%2C%22coordinates%22%3A%5B-73.99%2C40.73%5D%7D%2C%22properties%22%3A%7B%22marker-color%22%3A%22%23e74c3c%22%2C%22marker-size%22%3A%22large%22%2C%22marker-symbol%22%3A%22B%22%7D%7D)/auto/700x500"
 ```
 
+## Map styles
+
+The map's look is a separate concern from the overlay logic — swapping
+styles doesn't touch how markers, paths, or GeoJSON are drawn, only the
+colors and fonts of the base map underneath them. Three styles ship in
+`styles/`, selected with the `STYLE` env var:
+
+- `basic` (default) — the neutral, muted palette shown in every render
+  above
+- `dark` — a dark background for dashboards, night-mode UIs, or any product
+  surface that's already dark themed
+- `alt` — a brighter, higher-contrast colorway with saturated blue water
+  and orange/amber roads, closer to what a lot of consumer mapping apps
+  default to
+
+```bash
+docker compose run --rm -e STYLE=dark -p 8080:8080 api
+```
+
+![Dark style](docs/images/dark.png)
+
+```bash
+docker compose run --rm -e STYLE=alt -p 8080:8080 api
+```
+
+![Alt colorway with saturated water and roads](docs/images/alt.png)
+
+Rolling your own is just another JSON file in `styles/` — see
+"Configuring the service" below for the two constraints a custom style
+needs to satisfy (source name, glyph URL).
+
 ## Getting started
 
 The fastest path to a rendered map uses the public OpenFreeMap tile
@@ -261,7 +292,7 @@ into `src/config.ts`:
 | `MAX_DIM` | `2048` | Max width/height (CSS px) |
 | `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` marker icons (SSRF surface — disable on untrusted input) |
 | `ATTRIBUTION` | `© OpenStreetMap contributors` | Bottom-right credit; empty disables |
-| `STYLE` | `basic` | Style name in `styles/` |
+| `STYLE` | `basic` | Style name in `styles/` (ships with `basic`, `dark`, `alt`) |
 
 If you want to bring your own map style, drop any OpenMapTiles-schema
 MapLibre style JSON into `styles/`, keep its vector source named
