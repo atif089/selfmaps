@@ -1,0 +1,18 @@
+node_modules/
+dist/
+build/
+.env
+
+# Planetiler ingest inputs/output — re-downloaded/rebuilt by the `ingest` service
+data/sources/
+data/tile_weights.tsv.gz
+data/tiles.mbtiles
+data/tmp/
+
+# ad-hoc local test output
+test-output/
+/*.png
+
+# local Claude Code session state (not shared config)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock

@@ -1,0 +1,30 @@
+{
+  "name": "selfmaps",
+  "version": "1.0.0",
+  "description": "Self-hosted service that generates static map images from OpenStreetMap vector tiles using MapLibre Native",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/unit/*.test.js tests/integration/*.test.js"
+  },
+  "dependencies": {
+    "@maplibre/maplibre-gl-native": "^6.1.0",
+    "better-sqlite3": "^11.10.0",
+    "express": "^4.21.2",
+    "sharp": "^0.33.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/express": "^4.17.21",
+    "@types/geojson": "^7946.0.16",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3"
+  }
+}
