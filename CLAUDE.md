@@ -1,0 +1,58 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+Self-hosted implementation to generate static map images. Express + TypeScript service
+that renders PNG map images server-side using MapLibre Native (`@maplibre/maplibre-gl-native`,
+CPU rendering via Mesa llvmpipe, no browser/GPU). Two tile-source modes:
+
+- **Mode A**: remote OpenMapTiles-schema TileJSON (default: OpenFreeMap public endpoint)
+- **Mode B**: local MBTiles (SQLite) file, built via Planetiler (`docker-compose.selfhosted.yml` `ingest` service)
+
+Which mode is active is decided at startup by `TILES_URL`: `mbtiles://...` → Mode B, else Mode A.
+Check via `curl /health` — `{"mode": "self-hosted (mbtiles)"}` vs `{"mode": "remote tiles"}`.
+
+## Commands
+
+```bash
+npm run build       # tsc -> dist/
+npm run typecheck    # tsc --noEmit, no test suite exists
+npm start            # node dist/index.js
+docker compose up -d --build                                    # Mode A, full stack
+docker compose -f docker-compose.selfhosted.yml run --rm ingest  # Mode B: build MBTiles from OSM extract (AREA=<geofabrik-slug>)
+docker compose -f docker-compose.selfhosted.yml up -d --build api  # Mode B: serve against local mbtiles
+```
+
+No test framework/scripts in package.json — verification is via manual `curl` against `/static/...` and `/health` (see README "Testing" section for the standard error-case curls).
+
+## Architecture
+
+Request flow through `src/index.ts` (`GET /static/{overlays}/{position}/{size}`):
+
+1. **Parse** — path split manually on `req.path` (not Express route params) because encoded
+   GeoJSON overlays contain characters that would break normal route parsing.
+2. `overlays.ts` `parseOverlays` — parses Mapbox-syntax overlay specs (`pin-`, `url-`, `path-`, `geojson(...)`) into `Overlays { markers, paths, geojson }`. Also extracts Point features out of GeoJSON into markers (simplestyle-spec `marker-color`/`marker-size`/`marker-symbol`).
+3. `camera.ts` `parsePosition` + `resolveCamera` — position segment is `lon,lat,zoom[,bearing[,pitch]]`, `auto` (fit to overlay bounds), or `[w,s,e,n]` bbox. Web Mercator math implemented locally (no turf/mapbox-gl-js dependency).
+4. `markers.ts` `buildMarkerImages` — rasterizes pin SVGs (sharp) or fetches remote icon URLs, deduplicated by content-derived id, into raw RGBA buffers for MapLibre's `addImage`.
+5. `style.ts` `buildStyle` — clones the base style JSON from `styles/{STYLE}.json`, swaps in the real tile source (`buildSource`), and appends overlay sources/layers (paths, geojson, marker symbol layers) *above* the base layers so overlays draw on top of labels, matching Mapbox Static Images behavior.
+6. `render.ts` `renderPng` — acquires a MapLibre Native map instance from a per-pixel-ratio pool (`MapPool`; native maps are expensive/non-reentrant), loads the style, adds marker images, renders raw pixels, encodes PNG via sharp. On error the map instance is marked broken and discarded rather than returned to the pool.
+7. `addAttribution` composites bottom-right attribution text via an SVG overlay unless `?attribution=false`.
+
+**Resource loading** (`render.ts` `requestHandler`, passed to `mbgl.Map`) is the single place all MapLibre Native resource fetches go through — three schemes:
+- `local://fonts/...` — bundled glyph PBFs, tries each fallback font in a comma-separated fontstack
+- `mbtiles://tiles/{z}/{x}/{y}.pbf` — reads from `MBTiles` (Mode B only), converts XYZ y to TMS
+- `http(s)://` — remote TileJSON/tiles (Mode A), with a small in-process LRU cache (`remoteCache`)
+
+`mbtiles.ts` `MBTiles` is a thin read-only better-sqlite3 wrapper; handles gzip-compressed tile blobs transparently.
+
+Errors throughout use `HttpError(status, message)` (from `overlays.ts`) caught centrally in `index.ts` and returned as Mapbox-style `{"message": "..."}` JSON.
+
+**Docker/runtime note**: `docker-entrypoint.sh` starts a headless Xvfb before `node dist/index.js` — MapLibre Native's GL context needs an X display even for off-screen CPU rendering.
+
+## Config
+
+All runtime config is env-driven through `src/config.ts` (single source of truth for defaults) — see README "Configuration (env)" table for the full var list (`TILES_URL`, `PORT`, `POOL_SIZE`, `MAX_DIM`, `ALLOW_REMOTE_ICONS`, `ATTRIBUTION`, `STYLE`, plus `MAX_MARKERS`/`MAX_GEOJSON_BYTES`/`FETCH_TIMEOUT_MS` not in the table).
+
+Custom styles must keep the vector source named `openmaptiles` and glyphs pointed at `local://fonts/{fontstack}/{range}.pbf` (see `style.ts` `buildSource`/`loadBaseStyle`).

@@ -1,0 +1,207 @@
+# selfmaps — self-hosted static map image generator
+
+If you've ever wired a "static map" thumbnail into a product — an order
+confirmation page, a listing card, a PDF export — you've probably reached
+for Mapbox's or Google's Static Images API. It's a good API: hand it a
+center point, a zoom level, maybe a pin, and get back a PNG. But it also
+means every thumbnail render is a billed API call to someone else's
+servers, against someone else's rate limits, using someone else's map data
+license.
+
+selfmaps is that same API, running on your own infrastructure. It's a
+Dockerized REST service that renders PNG map images from OpenStreetMap-
+derived vector tiles, using MapLibre Native for server-side rendering on
+the CPU (via Mesa llvmpipe — no browser, no headless Chrome, no GPU
+required). Everything in the stack is open source and the map data is
+OpenStreetMap, so there's no commercial map service anywhere in the
+request path.
+
+A few things make up the stack:
+
+- **Renderer:** [@maplibre/maplibre-gl-native](https://github.com/maplibre/maplibre-native) (Node 22 + TypeScript)
+- **Tiles:** OpenMapTiles-schema vector tiles, in one of two modes (more on this below)
+- **Fonts:** bundled KlokanTech Noto Sans SDF glyphs (OFL) — labels render even with no internet access
+- **Compositing:** sharp handles PNG encoding, the attribution overlay, and marker rasterization
+
+## Getting started
+
+The fastest path to a rendered map uses the public OpenFreeMap tile
+endpoint — no API key, no data to download, no self-hosted tile store. This
+is "Mode A," and it's the default.
+
+```bash
+docker compose up -d --build
+curl -o map.png "http://localhost:8080/static/-122.4194,37.7749,12/600x400"
+```
+
+That's a full request/response round trip: a running container, a real PNG
+of San Francisco at zoom 12, written to `map.png`.
+
+## Two ways to serve tiles
+
+Under the hood, selfmaps decides how to fetch vector tiles based on a
+single environment variable, `TILES_URL`. If it points at an `mbtiles://`
+file, you're in **Mode B** — fully self-hosted, no network access needed at
+render time. Anything else (an `https://` TileJSON endpoint) puts you in
+**Mode A** — the quick-start above.
+
+Mode B trades a little setup time for total independence from any external
+tile provider. Tile storage is a single SQLite file
+(`./data/tiles.mbtiles`) built with [Planetiler](https://github.com/onthegomap/planetiler)
+from a raw OpenStreetMap extract — no PostGIS database to operate, no
+running tile server, just a file on disk.
+
+```bash
+# 1. Build vector tiles from an OSM extract (Geofabrik area slug).
+#    monaco takes seconds; countries take minutes-to-hours and more RAM.
+AREA=monaco docker compose -f docker-compose.selfhosted.yml run --rm ingest
+
+# 2. Start the API against the local tiles (no internet needed at render time)
+docker compose -f docker-compose.selfhosted.yml up -d --build api
+
+curl -o map.png "http://localhost:8080/static/7.4246,43.7384,14/600x400@2x"
+```
+
+You're not limited to what you build yourself, either — any
+OpenMapTiles-schema `.mbtiles` file will work, including downloads from
+[OpenMapTiles](https://data.maptiler.com/downloads/planet/) if the
+licensing terms fit your use case.
+
+Whichever mode is active, `/health` will tell you:
+
+```bash
+curl http://localhost:8080/health
+# {"status":"ok","mode":"remote tiles"}            Mode A
+# {"status":"ok","mode":"self-hosted (mbtiles)"}   Mode B
+```
+
+Check this first when debugging blank or unexpected renders — a healthy
+server pointed at the wrong mode (or an mbtiles extract that just doesn't
+cover the area you asked for) will happily return a blank image instead of
+an error.
+
+## The static image API
+
+The URL shape mirrors the Mapbox Static Images API closely enough that
+existing client code usually needs only the hostname changed:
+
+```
+GET /static/{overlays}/{position}/{width}x{height}[@2x][?padding=N&attribution=false]
+GET /static/{position}/{width}x{height}[@2x]
+```
+
+The **position** segment is the most flexible part of the URL. It accepts
+three forms:
+
+| Form | Meaning |
+|---|---|
+| `lon,lat,zoom[,bearing[,pitch]]` | An explicit camera |
+| `auto` | Fit the camera to whatever overlays are present |
+| `[minLon,minLat,maxLon,maxLat]` | Fit the camera to an explicit bounding box |
+
+**Size** is `600x400` for a standard render or `600x400@2x` for retina —
+double the pixel density, same logical dimensions. There's a ceiling on
+both width and height, `MAX_DIM` (2048 by default), to keep any one request
+from monopolizing a renderer.
+
+**Overlays** are a comma-separated list, drawn in the order given, and
+always drawn above the base map's labels — the same layering behavior the
+Mapbox API uses. Four overlay types are supported, using the same
+mini-syntax:
+
+| Overlay | Example |
+|---|---|
+| Pin marker | `pin-s(-74,40.7)` · `pin-l+f00(-74,40.7)` · `pin-m-A+00f(-74,40.7)` (sizes s/m/l, label ≤2 chars, hex color) |
+| Custom icon | `url-https%3A%2F%2Fexample.com%2Ficon.png(-74,40.7)` |
+| Path (encoded polyline) | `path-5+f44-0.8(%7DihxE...)` → `path-{width}+{stroke}-{strokeOpacity}+{fill}-{fillOpacity}(polyline5)` |
+| GeoJSON | `geojson(%7B%22type%22...%7D)` — supports simplestyle-spec: `stroke`, `stroke-width`, `stroke-opacity`, `fill`, `fill-opacity`, `marker-color`, `marker-size`, `marker-symbol` |
+
+A note on curl: URLs containing `[ ] { }` — bounding-box positions, encoded
+polylines, raw GeoJSON — need `curl -g` (globoff), or curl will mangle them
+before they ever reach the server.
+
+Here's the API in practice, end to end:
+
+```bash
+# Center + zoom
+curl -g -o 1.png "http://localhost:8080/static/-122.4194,37.7749,12/600x400"
+
+# Bearing 45°, pitch 60°, retina
+curl -g -o 2.png "http://localhost:8080/static/-122.4194,37.7749,15,45,60/800x600@2x"
+
+# Markers with colors + labels, auto-fit
+curl -g -o 3.png "http://localhost:8080/static/pin-l-A+e74c3c(-122.42,37.78),pin-s-B+2980b9(-122.40,37.76)/auto/600x400"
+
+# Custom icon marker (URL percent-encoded)
+curl -g -o 4.png "http://localhost:8080/static/url-https%3A%2F%2Fexample.com%2Ficon.png(-122.42,37.78)/auto/400x300"
+
+# Route polyline (encoded), auto-fit with padding
+curl -g -o 5.png "http://localhost:8080/static/path-5+f44-0.7(_p~iF~ps|U_ulLnnqC_mqNvxq%60@)/auto/600x400?padding=80"
+
+# Filled polygon
+curl -g -o 6.png "http://localhost:8080/static/path-3+0a0-1+0a0-0.3(}~kvHmzrr@bA{K\`Ce@nApAhDC|DoIzCy@hA}@dDsGzAaJzBuLrERvD)/auto/500x400"
+
+# GeoJSON with simplestyle (large red pin labeled "B")
+curl -g -o 7.png "http://localhost:8080/static/geojson(%7B%22type%22%3A%22Feature%22%2C%22geometry%22%3A%7B%22type%22%3A%22Point%22%2C%22coordinates%22%3A%5B-73.99%2C40.73%5D%7D%2C%22properties%22%3A%7B%22marker-color%22%3A%22%23e74c3c%22%2C%22marker-size%22%3A%22large%22%2C%22marker-symbol%22%3A%22B%22%7D%7D)/auto/400x300"
+
+# Bounding box
+curl -g -o 8.png "http://localhost:8080/static/[-122.51,37.70,-122.35,37.83]/600x400"
+```
+
+## Testing your setup
+
+There's an automated test suite (see below), but when you're poking at a
+running server by hand, curl remains the fastest feedback loop. Start with
+`/health` — as noted above, it's the single most useful diagnostic when a
+render comes back looking wrong rather than erroring outright.
+
+The error paths are worth exercising too, since they tell you a lot about
+how the service will behave in front of real client code. Errors come back
+as Mapbox-style JSON — `{"message": "..."}` — with an appropriate 4xx/5xx
+status:
+
+```bash
+curl "http://localhost:8080/foo"                              # 404 unknown route
+curl "http://localhost:8080/static/999,999,12/600x400"        # 422 coords out of range
+curl "http://localhost:8080/static/-97.75,30.26,12/0x0"       # 422 bad size
+curl "http://localhost:8080/static/auto/600x400"              # 422 auto needs overlays
+```
+
+For repeatable, CI-friendly verification, run the test suite instead:
+
+```bash
+npm test
+```
+
+This builds the project and runs a Node.js `node:test` suite covering the
+parsing and rendering logic in isolation (position/overlay parsing, style
+generation, MBTiles reads) as well as full request/response integration
+tests against a small bundled Monaco tile fixture — no network access or
+external services required.
+
+## Configuring the service
+
+Every runtime knob is an environment variable, with sensible defaults baked
+into `src/config.ts`:
+
+| Var | Default | Meaning |
+|---|---|---|
+| `TILES_URL` | `https://tiles.openfreemap.org/planet` | TileJSON URL (Mode A) or `mbtiles:///data/tiles.mbtiles` (Mode B) |
+| `PORT` | `8080` | HTTP port |
+| `POOL_SIZE` | `4` | Pooled native map renderers per pixel ratio |
+| `MAX_DIM` | `2048` | Max width/height (CSS px) |
+| `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` marker icons (SSRF surface — disable on untrusted input) |
+| `ATTRIBUTION` | `© OpenStreetMap contributors` | Bottom-right credit; empty disables |
+| `STYLE` | `basic` | Style name in `styles/` |
+
+If you want to bring your own map style, drop any OpenMapTiles-schema
+MapLibre style JSON into `styles/`, keep its vector source named
+`openmaptiles`, point glyphs at `local://fonts/{fontstack}/{range}.pbf`, and
+set `STYLE=<name>`.
+
+## Licensing
+
+- **Map data:** © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright) — keep attribution on.
+- **OpenFreeMap public endpoint:** free for any use, no key required; for production SLAs, self-host instead (Mode B).
+- **Fonts:** Noto Sans (SIL OFL).
+- **Code:** MIT — see [LICENSE](LICENSE).
