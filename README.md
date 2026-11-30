@@ -238,6 +238,11 @@ CSS-style values (`padding=40,40,40,320` leaves room for a panel on the
 left). `before_layer` draws overlays beneath a named style layer instead of
 on top, e.g. `before_layer=road-name` to keep street labels above a route.
 
+`pin_style=classic` (or `PIN_STYLE=classic` for the whole server) swaps the
+flat teardrop pin for a round-headed one that is red by default:
+
+![Pins in the classic style](docs/images/pin-classic.png)
+
 A note on curl: URLs containing `[ ] { }` — bounding-box positions, encoded
 polylines, raw GeoJSON — need `curl -g` (globoff), or curl will mangle them
 before they ever reach the server.
@@ -318,6 +323,7 @@ into `src/config.ts`:
 | `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` marker icons (SSRF surface — disable on untrusted input) |
 | `ATTRIBUTION` | `© OpenStreetMap contributors` | Bottom-right credit; empty disables |
 | `STYLE` | `basic` | Default style name in `styles/` (ships with `basic`, `dark`, `alt`) |
+| `PIN_STYLE` | `default` | Pin marker look: `default` or `classic` (per request: `?pin_style=`) |
 | `STYLE_ALIASES` | empty | Mapbox-route style mappings, e.g. `mapbox/streets-v12=alt,acme/brand=dark` |
 | `MAX_MARKERS` | `100` | Max markers per request |
 | `MAX_GEOJSON_BYTES` | `262144` | Max decoded size of one GeoJSON overlay |

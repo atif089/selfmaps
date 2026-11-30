@@ -44,6 +44,9 @@ export const config = {
   /** Default style; also the fallback for unknown Mapbox-route style ids. */
   styleName: process.env.STYLE ?? 'basic',
 
+  /** Default pin marker look: "default" (flat teardrop) or "classic" (round-headed red pin). */
+  pinStyle: process.env.PIN_STYLE ?? 'default',
+
   /**
    * Extra `{username}/{style_id}` (or bare `{style_id}`) -> local style name
    * mappings for the Mapbox-compatible route, e.g.

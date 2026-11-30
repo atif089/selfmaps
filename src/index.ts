@@ -1,7 +1,7 @@
 import express, { Request, Response } from 'express';
 import { config } from './config';
 import { parsePadding, parsePosition, resolveCamera } from './camera';
-import { buildMarkerImages } from './markers';
+import { PIN_DEFAULT_COLORS, buildMarkerImages, parsePinStyle } from './markers';
 import { HttpError, parseOverlays, safeDecode } from './overlays';
 import { addAttribution, mbtiles, renderPng } from './render';
 import { buildSource, buildStyle, resolveStyleName } from './style';
@@ -59,12 +59,16 @@ async function handleStatic(
       throw new HttpError(422, `Width and height must be between 1 and ${config.maxDim}`);
     }
 
-    const overlays = parseOverlays(overlayStr, config);
+    const pinStyle = parsePinStyle(queryString(req.query.pin_style), config.pinStyle);
+    const overlays = parseOverlays(overlayStr, {
+      ...config,
+      defaultPinColor: PIN_DEFAULT_COLORS[pinStyle],
+    });
     const spec = parsePosition(safeDecode(posStr));
     const padding = parsePadding(queryString(req.query.padding), width, height);
     const camera = resolveCamera(spec, overlays, width, height, padding);
 
-    const { images, iconIdFor } = await buildMarkerImages(overlays.markers, ratio);
+    const { images, iconIdFor } = await buildMarkerImages(overlays.markers, ratio, pinStyle);
     const style = buildStyle(sourceSpec, overlays, iconIdFor, {
       styleName,
       beforeLayer: queryString(req.query.before_layer),
@@ -93,6 +97,7 @@ async function handleStatic(
  * Position may also be "auto" or "[minLon,minLat,maxLon,maxLat]".
  * Optional query: ?padding=64 (auto/bbox fitting; 1-4 CSS-style values)
  *                 ?attribution=false  ?before_layer={layer id}
+ *                 ?pin_style=default|classic
  */
 app.get(/^\/static\/.+/, (req, res) =>
   handleStatic(req, res, req.path.slice('/static/'.length), config.styleName)

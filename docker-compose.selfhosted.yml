@@ -17,6 +17,7 @@ services:
       ALLOW_REMOTE_ICONS: ${ALLOW_REMOTE_ICONS:-false}
       STYLE: ${STYLE:-basic}
       STYLE_ALIASES: ${STYLE_ALIASES:-}
+      PIN_STYLE: ${PIN_STYLE:-default}
     volumes:
       - ./data:/data:ro
     restart: unless-stopped

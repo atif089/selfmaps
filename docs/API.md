@@ -114,7 +114,7 @@ base map layer, labels included.
   `airport` or `harbor`. A longer label that is not a Maki icon is cut to its
   first two characters.
 - `color` is a 3- or 6-digit hex color without `#`. The default is gray
-  (`7e7e7e`).
+  (`7e7e7e`), or red (`ea4335`) with the `classic` pin style.
 - The pin tip sits on the coordinate.
 
 ```
@@ -125,6 +125,14 @@ pin-l-airport+e74c3c(-122.379,37.6213)
 ```
 
 ![Pins with Maki icons](images/maki.png)
+
+Pins come in two looks, chosen with the `pin_style` query parameter or the
+`PIN_STYLE` setting. `default` is a flat teardrop with a white outline.
+`classic` is a round-headed pin that tapers to a fine point, outlined and
+dotted in a darker shade of its own color. Sizes, labels, icons and colors
+work the same in both.
+
+![The same pins in the classic style](images/pin-classic.png)
 
 **Custom icons** fetch a PNG, JPEG, WebP or SVG over http(s) and center it on
 the coordinate. The URL must be percent-encoded. Images above 2 MB are
@@ -170,6 +178,7 @@ interpret `[ ] { }`.
 |---|---|---|
 | `padding` | `64` | Minimum space in pixels between the fitted content and the image edge. Only used with `auto` and bounding-box positions. Takes 1 to 4 comma-separated values like CSS: `all`, `vertical,horizontal`, `top,horizontal,bottom`, or `top,right,bottom,left`. Padding too large for the image is scaled down. |
 | `before_layer` | none | Id of a base style layer; overlays are drawn directly below it instead of on top (for example `before_layer=road-name` keeps labels above a route). An id that is not in the style is ignored. |
+| `pin_style` | `PIN_STYLE` | Look of `pin-` markers and GeoJSON points for this request: `default` or `classic`. Any other value is a 422. |
 | `attribution` | `true` | `false` removes the bottom-right attribution text. OpenStreetMap's license requires attribution somewhere near the map. |
 
 Unknown parameters, including Mapbox's `access_token` and `logo`, are ignored.
@@ -205,7 +214,7 @@ The output is always PNG. Errors return JSON in the Mapbox shape,
 |---|---|
 | `403` | A `url-` icon was requested while `ALLOW_REMOTE_ICONS=false` |
 | `404` | Unknown route, or the path does not have a position and a size |
-| `422` | Invalid size, position, padding, overlay syntax, coordinates out of range, malformed percent-encoding, `auto` without overlays, too many markers, oversized GeoJSON, or an icon that could not be fetched |
+| `422` | Invalid size, position, padding, pin style, overlay syntax, coordinates out of range, malformed percent-encoding, `auto` without overlays, too many markers, oversized GeoJSON, or an icon that could not be fetched |
 | `500` | Rendering failed, for example the tile source is unreachable |
 
 A request for an area your tiles do not cover is not an error: it returns a
@@ -288,6 +297,7 @@ All settings are environment variables.
 | `TILES_URL` | `https://tiles.openfreemap.org/planet` | TileJSON URL of OpenMapTiles-schema tiles (Mode A), or `mbtiles:///path/to/file.mbtiles` (Mode B) |
 | `PORT` | `8080` | HTTP port |
 | `STYLE` | `basic` | Default style, a file name in `styles/` (`basic`, `dark`, `alt`) |
+| `PIN_STYLE` | `default` | Default pin look, `default` or `classic`; a request can override it with `pin_style` |
 | `STYLE_ALIASES` | empty | Mapbox style mappings: `username/style_id=local` pairs, comma-separated |
 | `POOL_SIZE` | `4` | Renderers kept per pixel ratio; also the number of concurrent renders, further requests queue |
 | `MAX_DIM` | `2048` | Maximum width and height in CSS pixels |

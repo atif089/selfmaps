@@ -170,6 +170,24 @@ test('pin with a Maki icon renders differently from a plain pin', async () => {
   assert.ok(!icon.equals(plain));
 });
 
+test('pin_style=classic renders a different pin; an unknown style is a 422', async () => {
+  const url = `${server.base}/static/pin-l(7.4246,43.7384)/${MONACO}/300x200`;
+  const def = await png(url);
+  const classic = await png(`${url}?pin_style=classic`);
+  assert.ok(!def.equals(classic));
+  const bad = await fetch(`${url}?pin_style=fancy`);
+  assert.equal(bad.status, 422);
+});
+
+test('PIN_STYLE sets the server default pin style', async (t) => {
+  const s = await spawnServer({ PIN_STYLE: 'classic' });
+  t.after(() => s.stop());
+  const path = `/static/pin-l(7.4246,43.7384)/${MONACO}/300x200`;
+  const viaEnv = await png(`${s.base}${path}`);
+  const viaQuery = await png(`${server.base}${path}?pin_style=classic`);
+  assert.ok(viaEnv.equals(viaQuery));
+});
+
 test('padding accepts CSS-style multiple values and changes the framing', async () => {
   const overlay = 'pin-s(7.41,43.73),pin-s(7.44,43.75)';
   const even = await png(`${server.base}/static/${overlay}/auto/400x300?padding=20`);

@@ -138,7 +138,9 @@ function parseLonLat(args: string, context: string): [number, number] {
   return [lon, lat];
 }
 
-function parsePin(head: string, args: string): Marker {
+const DEFAULT_PIN_COLOR = '#7e7e7e';
+
+function parsePin(head: string, args: string, defaultColor: string): Marker {
   // pin-{size}[-{label|maki-icon}][+{color}]
   const m = head.match(/^pin-([sml])(?:-([^+]+))?(?:\+([0-9a-fA-F]{3,8}))?$/);
   if (!m) throw new HttpError(422, `Invalid marker spec: ${head}`);
@@ -151,7 +153,7 @@ function parsePin(head: string, args: string): Marker {
     size: m[1] as MarkerSize,
     label,
     ...(symbol ? { symbol } : {}),
-    color: normalizeColor(m[3], '#7e7e7e'),
+    color: normalizeColor(m[3], defaultColor),
   };
 }
 
@@ -218,7 +220,11 @@ function parseGeoJson(args: string, maxBytes: number): GeoJsonOverlay {
  * markers honoring simplestyle-spec properties (marker-color, marker-size,
  * marker-symbol). Non-point features stay in the overlay source.
  */
-function extractGeoJsonPoints(overlay: GeoJsonOverlay, markers: Marker[]): void {
+function extractGeoJsonPoints(
+  overlay: GeoJsonOverlay,
+  markers: Marker[],
+  defaultColor: string
+): void {
   const rest: GeoJSON.Feature[] = [];
   for (const f of overlay.data.features) {
     if (f.geometry && f.geometry.type === 'Point') {
@@ -235,7 +241,7 @@ function extractGeoJsonPoints(overlay: GeoJsonOverlay, markers: Marker[]): void 
         lat,
         kind: 'pin',
         size,
-        color: normalizeColor(p['marker-color'] as string | undefined, '#7e7e7e'),
+        color: normalizeColor(p['marker-color'] as string | undefined, defaultColor),
         label,
         ...(symbol ? { symbol } : {}),
       });
@@ -248,8 +254,15 @@ function extractGeoJsonPoints(overlay: GeoJsonOverlay, markers: Marker[]): void 
 
 export function parseOverlays(
   spec: string | undefined,
-  limits: { maxMarkers: number; maxGeoJsonBytes: number; allowRemoteIcons: boolean }
+  limits: {
+    maxMarkers: number;
+    maxGeoJsonBytes: number;
+    allowRemoteIcons: boolean;
+    /** Color for pins that do not specify one (depends on the pin style). */
+    defaultPinColor?: string;
+  }
 ): Overlays {
+  const pinColor = limits.defaultPinColor ?? DEFAULT_PIN_COLOR;
   const overlays: Overlays = { markers: [], paths: [], geojson: [] };
   if (!spec) return overlays;
 
@@ -271,7 +284,7 @@ export function parseOverlays(
     const args = item.slice(open + 1, close);
 
     if (head.startsWith('pin-')) {
-      overlays.markers.push(parsePin(head, args));
+      overlays.markers.push(parsePin(head, args, pinColor));
     } else if (head.startsWith('url-')) {
       if (!limits.allowRemoteIcons) {
         throw new HttpError(403, 'Remote marker icons are disabled (ALLOW_REMOTE_ICONS=false)');
@@ -281,7 +294,7 @@ export function parseOverlays(
       overlays.paths.push(parsePath(head, args));
     } else if (head === 'geojson') {
       const g = parseGeoJson(args, limits.maxGeoJsonBytes);
-      extractGeoJsonPoints(g, overlays.markers);
+      extractGeoJsonPoints(g, overlays.markers, pinColor);
       overlays.geojson.push(g);
     } else {
       throw new HttpError(422, `Unknown overlay type: ${head.slice(0, 40)}`);

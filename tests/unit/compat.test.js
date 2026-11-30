@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { HttpError, parseOverlays, labelOrSymbol } = require('../../dist/overlays');
 const { parsePadding, fitBounds } = require('../../dist/camera');
 const { buildStyle, resolveStyleName, styleExists } = require('../../dist/style');
-const { buildMarkerImages } = require('../../dist/markers');
+const { buildMarkerImages, parsePinStyle, PIN_DEFAULT_COLORS } = require('../../dist/markers');
 const { makiPaths, hasMakiIcon } = require('../../dist/maki');
 
 const LIMITS = { maxMarkers: 100, maxGeoJsonBytes: 256 * 1024, allowRemoteIcons: true };
@@ -176,6 +176,35 @@ test('buildMarkerImages: a symbol pin is a distinct image from a label or plain 
   assert.equal(images.length, 3);
   assert.ok(!images[0].data.equals(images[2].data));
   assert.ok(!images[1].data.equals(images[2].data));
+});
+
+// --- pin styles ------------------------------------------------------------
+
+test('parsePinStyle: accepts known styles, falls back to the default, rejects others', () => {
+  assert.equal(parsePinStyle(undefined, 'default'), 'default');
+  assert.equal(parsePinStyle(undefined, 'classic'), 'classic');
+  assert.equal(parsePinStyle('Classic', 'default'), 'classic');
+  assert.throws(() => parsePinStyle('fancy', 'default'), is422);
+});
+
+test('buildMarkerImages: classic pins are the same size but a different image', async () => {
+  const m = [{ lon: 0, lat: 0, kind: 'pin', size: 'm', color: '#ea4335' }];
+  const def = await buildMarkerImages(m, 1);
+  const classic = await buildMarkerImages(m, 1, 'classic');
+  assert.equal(classic.images[0].width, def.images[0].width);
+  assert.equal(classic.images[0].height, def.images[0].height);
+  assert.equal(classic.images[0].anchor, 'bottom');
+  assert.ok(!classic.images[0].data.equals(def.images[0].data));
+  assert.notEqual(classic.iconIdFor(m[0]), def.iconIdFor(m[0]));
+});
+
+test('parseOverlays: defaultPinColor applies only to pins without a color', () => {
+  const g = encodeURIComponent(JSON.stringify({ type: 'Point', coordinates: [1, 2] }));
+  const { markers } = parseOverlays(`pin-s(1,2),pin-s+00f(1,2),geojson(${g})`, {
+    ...LIMITS,
+    defaultPinColor: PIN_DEFAULT_COLORS.classic,
+  });
+  assert.deepEqual(markers.map((m) => m.color), ['#ea4335', '#0000ff', '#ea4335']);
 });
 
 // --- percent-encoded delimiters -------------------------------------------
