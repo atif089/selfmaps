@@ -10,6 +10,8 @@ services:
       POOL_SIZE: ${POOL_SIZE:-4}
       MAX_DIM: ${MAX_DIM:-2048}
       ALLOW_REMOTE_ICONS: ${ALLOW_REMOTE_ICONS:-true}
+      STYLE: ${STYLE:-basic}
+      STYLE_ALIASES: ${STYLE_ALIASES:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

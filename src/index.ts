@@ -1,10 +1,10 @@
-import express from 'express';
+import express, { Request, Response } from 'express';
 import { config } from './config';
-import { parsePosition, resolveCamera } from './camera';
+import { parsePadding, parsePosition, resolveCamera } from './camera';
 import { buildMarkerImages } from './markers';
-import { HttpError, parseOverlays } from './overlays';
+import { HttpError, parseOverlays, safeDecode } from './overlays';
 import { addAttribution, mbtiles, renderPng } from './render';
-import { buildSource, buildStyle } from './style';
+import { buildSource, buildStyle, resolveStyleName } from './style';
 
 const app = express();
 app.disable('x-powered-by');
@@ -15,17 +15,25 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', mode: mbtiles ? 'self-hosted (mbtiles)' : 'remote tiles' });
 });
 
+/** First value of a query parameter as a string (repeated params keep the first). */
+function queryString(v: unknown): string | undefined {
+  if (Array.isArray(v)) v = v[0];
+  return typeof v === 'string' ? v : undefined;
+}
+
 /**
- * GET /static/{overlays}/{lon},{lat},{zoom}[,{bearing}[,{pitch}]]/{width}x{height}[@2x]
- * GET /static/{lon},{lat},{zoom}.../{width}x{height}[@2x]            (no overlays)
- * Position may also be "auto" or "[minLon,minLat,maxLon,maxLat]".
- * Optional query: ?padding=64  (auto/bbox fitting)  ?attribution=false
+ * Renders `{overlays}/{position}/{size}` (the part after ".../static/").
+ * `rest` is still percent-encoded so encoded GeoJSON overlays cannot break
+ * path segmentation.
  */
-app.get(/^\/static\/.+/, async (req, res) => {
+async function handleStatic(
+  req: Request,
+  res: Response,
+  rest: string,
+  styleName: string
+): Promise<void> {
   try {
-    // Parse from req.path (still percent-encoded) so encoded GeoJSON
-    // overlays cannot break path segmentation.
-    const parts = req.path.slice('/static/'.length).split('/').filter(Boolean);
+    const parts = rest.split('/').filter(Boolean);
     let overlayStr: string | undefined;
     let posStr: string;
     let sizeStr: string;
@@ -52,12 +60,15 @@ app.get(/^\/static\/.+/, async (req, res) => {
     }
 
     const overlays = parseOverlays(overlayStr, config);
-    const spec = parsePosition(decodeURIComponent(posStr));
-    const padding = Math.max(0, Math.min(Number(req.query.padding) || 64, Math.min(width, height) / 2 - 8));
+    const spec = parsePosition(safeDecode(posStr));
+    const padding = parsePadding(queryString(req.query.padding), width, height);
     const camera = resolveCamera(spec, overlays, width, height, padding);
 
     const { images, iconIdFor } = await buildMarkerImages(overlays.markers, ratio);
-    const style = buildStyle(sourceSpec, overlays, iconIdFor);
+    const style = buildStyle(sourceSpec, overlays, iconIdFor, {
+      styleName,
+      beforeLayer: queryString(req.query.before_layer),
+    });
 
     let png = await renderPng({ style, camera, width, height, ratio, images });
     if (req.query.attribution !== 'false') {
@@ -74,6 +85,29 @@ app.get(/^\/static\/.+/, async (req, res) => {
     if (status >= 500) console.error('render error:', e);
     res.status(status).json({ message: e.message ?? 'Internal error' });
   }
+}
+
+/**
+ * GET /static/{overlays}/{lon},{lat},{zoom}[,{bearing}[,{pitch}]]/{width}x{height}[@2x]
+ * GET /static/{lon},{lat},{zoom}.../{width}x{height}[@2x]            (no overlays)
+ * Position may also be "auto" or "[minLon,minLat,maxLon,maxLat]".
+ * Optional query: ?padding=64 (auto/bbox fitting; 1-4 CSS-style values)
+ *                 ?attribution=false  ?before_layer={layer id}
+ */
+app.get(/^\/static\/.+/, (req, res) =>
+  handleStatic(req, res, req.path.slice('/static/'.length), config.styleName)
+);
+
+/**
+ * Mapbox Static Images API path, so existing clients only need a new host:
+ * GET /styles/v1/{username}/{style_id}/static/{overlays}/{position}/{size}
+ * The style is mapped to a local one (see resolveStyleName); access_token
+ * and other Mapbox-only query parameters are accepted and ignored.
+ */
+const MAPBOX_ROUTE = /^\/styles\/v1\/([^/]+)\/([^/]+)\/static\/(.+)$/;
+app.get(MAPBOX_ROUTE, (req, res) => {
+  const [, username, styleId, rest] = req.path.match(MAPBOX_ROUTE)!;
+  return handleStatic(req, res, rest, resolveStyleName(username, styleId));
 });
 
 app.use((_req, res) => {

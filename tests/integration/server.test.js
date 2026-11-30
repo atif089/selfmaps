@@ -126,6 +126,80 @@ test('?attribution=false suppresses the attribution overlay (smaller than defaul
   assert.notEqual(a.length, b.length);
 });
 
+// --- Mapbox Static Images API compatibility --------------------------------
+
+async function png(url) {
+  const res = await fetch(url);
+  assert.equal(res.status, 200, `${url} -> ${res.status}`);
+  assert.equal(res.headers.get('content-type'), 'image/png');
+  return Buffer.from(await res.arrayBuffer());
+}
+
+test('Mapbox route: /styles/v1/{user}/{style}/static/... renders, access_token ignored', async () => {
+  const buf = await png(`${server.base}/styles/v1/mapbox/streets-v12/static/${MONACO}/300x200?access_token=pk.test`);
+  assert.equal(buf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+});
+
+test('Mapbox route: style id selects the style per request', async () => {
+  const dark = await png(`${server.base}/styles/v1/mapbox/dark-v11/static/${MONACO}/300x200`);
+  const light = await png(`${server.base}/styles/v1/mapbox/light-v11/static/${MONACO}/300x200`);
+  const native = await png(`${server.base}/static/${MONACO}/300x200`);
+  assert.ok(!dark.equals(light));
+  assert.ok(light.equals(native)); // light -> basic, the default style
+});
+
+test('Mapbox route: unknown style id falls back to the default style', async () => {
+  const unknown = await png(`${server.base}/styles/v1/someone/cjabc123/static/${MONACO}/300x200`);
+  const native = await png(`${server.base}/static/${MONACO}/300x200`);
+  assert.ok(unknown.equals(native));
+});
+
+test('Mapbox route: overlays, auto position and @2x work the same', async () => {
+  await png(`${server.base}/styles/v1/mapbox/outdoors-v12/static/pin-s-a+9ed4bd(7.42,43.73),pin-l-b+000(7.43,43.74)/auto/400x300@2x`);
+});
+
+test('Mapbox route: missing position/size is a 404 JSON error', async () => {
+  const res = await fetch(`${server.base}/styles/v1/mapbox/streets-v12/static/300x200`);
+  assert.equal(res.status, 404);
+  assert.ok((await res.json()).message);
+});
+
+test('pin with a Maki icon renders differently from a plain pin', async () => {
+  const icon = await png(`${server.base}/static/pin-l-harbor+2980b9(7.4246,43.7384)/${MONACO}/300x200`);
+  const plain = await png(`${server.base}/static/pin-l+2980b9(7.4246,43.7384)/${MONACO}/300x200`);
+  assert.ok(!icon.equals(plain));
+});
+
+test('padding accepts CSS-style multiple values and changes the framing', async () => {
+  const overlay = 'pin-s(7.41,43.73),pin-s(7.44,43.75)';
+  const even = await png(`${server.base}/static/${overlay}/auto/400x300?padding=20`);
+  const uneven = await png(`${server.base}/static/${overlay}/auto/400x300?padding=20,20,20,200`);
+  assert.ok(!even.equals(uneven));
+});
+
+test('422 on an invalid padding value', async () => {
+  const res = await fetch(`${server.base}/static/pin-s(7.41,43.73)/auto/400x300?padding=abc`);
+  assert.equal(res.status, 422);
+});
+
+test('before_layer draws overlays under the named layer', async () => {
+  const overlay = 'path-20+f00-1(' + encodeURIComponent('_wziGwvgl@_ibE_ibE') + ')';
+  const onTop = await png(`${server.base}/static/${overlay}/${MONACO}/400x300`);
+  const under = await png(`${server.base}/static/${overlay}/${MONACO}/400x300?before_layer=building`);
+  const unknown = await png(`${server.base}/static/${overlay}/${MONACO}/400x300?before_layer=nope`);
+  assert.ok(!onTop.equals(under));
+  assert.ok(onTop.equals(unknown));
+});
+
+test('a fully percent-encoded overlay segment renders', async () => {
+  await png(`${server.base}/static/${encodeURIComponent('pin-s-a+f00(7.4246,43.7384)')}/auto/300x200`);
+});
+
+test('422 (not 500) on malformed percent-encoding', async () => {
+  const res = await fetch(`${server.base}/static/path-5(%E0%A4%A)/auto/300x200`);
+  assert.equal(res.status, 422);
+});
+
 test('404 on an unknown route', async () => {
   const res = await fetch(`${server.base}/foo`);
   assert.equal(res.status, 404);

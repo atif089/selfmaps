@@ -182,13 +182,29 @@ an error.
 
 ## The static image API
 
-The URL shape mirrors the Mapbox Static Images API closely enough that
-existing client code usually needs only the hostname changed:
+This section is the short tour. The complete reference — every overlay
+option, query parameter, error code and config variable, plus how to run the
+container on its own — is in [docs/API.md](docs/API.md).
 
 ```
-GET /static/{overlays}/{position}/{width}x{height}[@2x][?padding=N&attribution=false]
+GET /static/{overlays}/{position}/{width}x{height}[@2x][?padding=N&before_layer=ID&attribution=false]
 GET /static/{position}/{width}x{height}[@2x]
 ```
+
+The same requests also work at the Mapbox Static Images API path, so
+existing Mapbox client code needs only the hostname changed (`access_token`
+is accepted and ignored):
+
+```
+GET /styles/v1/{username}/{style_id}/static/{overlays}/{position}/{width}x{height}[@2x]
+```
+
+On that route the style is picked per request: `mapbox/dark-v11` renders the
+`dark` style, `mapbox/streets-v12` renders `alt`, `mapbox/light-v11` renders
+`basic`, a style id matching a file in `styles/` uses that file, and anything
+else falls back to the default `STYLE`. `STYLE_ALIASES` adds your own
+mappings. See the [compatibility table](docs/API.md#mapbox-static-images-compatibility)
+for what is and isn't supported.
 
 The **position** segment is the most flexible part of the URL. It accepts
 three forms:
@@ -211,10 +227,16 @@ mini-syntax:
 
 | Overlay | Example |
 |---|---|
-| Pin marker | `pin-s(-74,40.7)` · `pin-l+f00(-74,40.7)` · `pin-m-A+00f(-74,40.7)` (sizes s/m/l, label ≤2 chars, hex color) |
+| Pin marker | `pin-s(-74,40.7)` · `pin-l+f00(-74,40.7)` · `pin-m-A+00f(-74,40.7)` · `pin-l-airport+f00(-74,40.7)` (sizes s/m/l, label ≤2 chars or a [Maki icon](https://labs.mapbox.com/maki-icons/) name, hex color) |
 | Custom icon | `url-https%3A%2F%2Fexample.com%2Ficon.png(-74,40.7)` |
 | Path (encoded polyline) | `path-5+f44-0.8(%7DihxE...)` → `path-{width}+{stroke}-{strokeOpacity}+{fill}-{fillOpacity}(polyline5)` |
 | GeoJSON | `geojson(%7B%22type%22...%7D)` — supports simplestyle-spec: `stroke`, `stroke-width`, `stroke-opacity`, `fill`, `fill-opacity`, `marker-color`, `marker-size`, `marker-symbol` |
+
+Two query parameters shape how overlays sit in the frame. `padding` sets the
+margin used by `auto` and bounding-box positions and takes one to four
+CSS-style values (`padding=40,40,40,320` leaves room for a panel on the
+left). `before_layer` draws overlays beneath a named style layer instead of
+on top, e.g. `before_layer=road-name` to keep street labels above a route.
 
 A note on curl: URLs containing `[ ] { }` — bounding-box positions, encoded
 polylines, raw GeoJSON — need `curl -g` (globoff), or curl will mangle them
@@ -246,6 +268,9 @@ curl -g -o 7.png "http://localhost:8080/static/geojson(%7B%22type%22%3A%22Featur
 
 # Bounding box
 curl -g -o 8.png "http://localhost:8080/static/[-122.51,37.70,-122.35,37.83]/600x400"
+
+# Mapbox-style URL, dark style, pins with Maki icons
+curl -g -o 9.png "http://localhost:8080/styles/v1/mapbox/dark-v11/static/pin-l-airport+e74c3c(-122.379,37.6213),pin-l-harbor+2980b9(-122.3937,37.7955)/auto/700x450?access_token=unused"
 ```
 
 ## Testing your setup
@@ -292,7 +317,11 @@ into `src/config.ts`:
 | `MAX_DIM` | `2048` | Max width/height (CSS px) |
 | `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` marker icons (SSRF surface — disable on untrusted input) |
 | `ATTRIBUTION` | `© OpenStreetMap contributors` | Bottom-right credit; empty disables |
-| `STYLE` | `basic` | Style name in `styles/` (ships with `basic`, `dark`, `alt`) |
+| `STYLE` | `basic` | Default style name in `styles/` (ships with `basic`, `dark`, `alt`) |
+| `STYLE_ALIASES` | empty | Mapbox-route style mappings, e.g. `mapbox/streets-v12=alt,acme/brand=dark` |
+| `MAX_MARKERS` | `100` | Max markers per request |
+| `MAX_GEOJSON_BYTES` | `262144` | Max decoded size of one GeoJSON overlay |
+| `FETCH_TIMEOUT_MS` | `15000` | Timeout for tile and icon downloads |
 
 If you want to bring your own map style, drop any OpenMapTiles-schema
 MapLibre style JSON into `styles/`, keep its vector source named
@@ -304,4 +333,5 @@ set `STYLE=<name>`.
 - **Map data:** © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright) — keep attribution on.
 - **OpenFreeMap public endpoint:** free for any use, no key required; for production SLAs, self-host instead (Mode B).
 - **Fonts:** Noto Sans (SIL OFL).
+- **Marker icons:** [Maki](https://github.com/mapbox/maki) (CC0).
 - **Code:** MIT — see [LICENSE](LICENSE).

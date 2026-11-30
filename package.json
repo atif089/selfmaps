@@ -15,6 +15,7 @@
     "test": "npm run build && node --test tests/unit/*.test.js tests/integration/*.test.js"
   },
   "dependencies": {
+    "@mapbox/maki": "^8.2.0",
     "@maplibre/maplibre-gl-native": "^6.1.0",
     "better-sqlite3": "^11.10.0",
     "express": "^4.21.2",

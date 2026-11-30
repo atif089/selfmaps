@@ -4,14 +4,68 @@ import { config } from './config';
 import { MBTiles } from './mbtiles';
 import { Marker, Overlays } from './overlays';
 
-let baseStyleCache: any;
+const baseStyleCache = new Map<string, any>();
 
-function loadBaseStyle(): any {
-  if (!baseStyleCache) {
-    const p = path.join(config.assetsDir, 'styles', `${config.styleName}.json`);
-    baseStyleCache = JSON.parse(fs.readFileSync(p, 'utf8'));
+const stylePath = (name: string) => path.join(config.assetsDir, 'styles', `${name}.json`);
+
+function loadBaseStyle(name: string): any {
+  let base = baseStyleCache.get(name);
+  if (!base) {
+    base = JSON.parse(fs.readFileSync(stylePath(name), 'utf8'));
+    baseStyleCache.set(name, base);
   }
-  return structuredClone(baseStyleCache);
+  return structuredClone(base);
+}
+
+const existsCache = new Map<string, boolean>();
+
+/** True when `styles/{name}.json` exists. Names are restricted to a safe charset. */
+export function styleExists(name: string): boolean {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
+  let ok = existsCache.get(name);
+  if (ok === undefined) {
+    ok = fs.existsSync(stylePath(name));
+    existsCache.set(name, ok);
+  }
+  return ok;
+}
+
+/** Nearest local equivalent of Mapbox's own styles (version suffix ignored). */
+const MAPBOX_STYLES: Record<string, string> = {
+  streets: 'alt',
+  outdoors: 'alt',
+  'navigation-day': 'alt',
+  light: 'basic',
+  dark: 'dark',
+  'navigation-night': 'dark',
+};
+
+/**
+ * Maps the `{username}/{style_id}` of a Mapbox-style URL to a local style:
+ * STYLE_ALIASES first, then a local style file named like the style id, then
+ * the built-in equivalents of Mapbox's own styles, and finally the default
+ * STYLE so unknown ids still render rather than fail.
+ */
+export function resolveStyleName(username: string, styleId: string): string {
+  const user = username.toLowerCase();
+  const id = styleId.toLowerCase();
+  const candidates = [
+    config.styleAliases[`${user}/${id}`],
+    config.styleAliases[id],
+    styleId,
+    user === 'mapbox' ? MAPBOX_STYLES[id.replace(/-v\d+$/, '')] : undefined,
+  ];
+  for (const c of candidates) {
+    if (c && styleExists(c)) return c;
+  }
+  return config.styleName;
+}
+
+export interface StyleOptions {
+  /** Local style name; defaults to the configured STYLE. */
+  styleName?: string;
+  /** Insert overlays below this base-style layer instead of on top (Mapbox `before_layer`). */
+  beforeLayer?: string;
 }
 
 /** Builds the vector source spec for the configured tile backend. */
@@ -33,15 +87,22 @@ export function buildSource(mbtiles: MBTiles | null): object {
  * Returns a complete style for one request: base style with the real tile
  * source plus overlay sources/layers (paths, geojson, marker symbols)
  * appended above everything so they render on top of labels, exactly like
- * the Mapbox Static Images API does.
+ * the Mapbox Static Images API does. With `beforeLayer` naming an existing
+ * base layer the overlays go directly below it instead; an unknown id is
+ * ignored (overlays stay on top).
  */
 export function buildStyle(
   sourceSpec: object,
   overlays: Overlays,
-  iconIdFor: (m: Marker) => string
+  iconIdFor: (m: Marker) => string,
+  opts: StyleOptions = {}
 ): any {
-  const style = loadBaseStyle();
+  const style = loadBaseStyle(opts.styleName ?? config.styleName);
   style.sources.openmaptiles = sourceSpec;
+
+  // Overlay layers are collected separately, then spliced into place.
+  const baseLayers: any[] = style.layers;
+  style.layers = [];
 
   overlays.paths.forEach((p, i) => {
     const closed =
@@ -142,5 +203,11 @@ export function buildStyle(
     }
   }
 
+  const overlayLayers: any[] = style.layers;
+  const at = opts.beforeLayer ? baseLayers.findIndex((l) => l.id === opts.beforeLayer) : -1;
+  style.layers =
+    at === -1
+      ? [...baseLayers, ...overlayLayers]
+      : [...baseLayers.slice(0, at), ...overlayLayers, ...baseLayers.slice(at)];
   return style;
 }

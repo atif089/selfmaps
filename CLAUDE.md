@@ -18,25 +18,26 @@ Check via `curl /health` — `{"mode": "self-hosted (mbtiles)"}` vs `{"mode": "r
 
 ```bash
 npm run build       # tsc -> dist/
-npm run typecheck    # tsc --noEmit, no test suite exists
+npm run typecheck    # tsc --noEmit
+npm test             # build + node:test suite (tests/unit, tests/integration)
 npm start            # node dist/index.js
 docker compose up -d --build                                    # Mode A, full stack
 docker compose -f docker-compose.selfhosted.yml run --rm ingest  # Mode B: build MBTiles from OSM extract (AREA=<geofabrik-slug>)
 docker compose -f docker-compose.selfhosted.yml up -d --build api  # Mode B: serve against local mbtiles
 ```
 
-No test framework/scripts in package.json — verification is via manual `curl` against `/static/...` and `/health` (see README "Testing" section for the standard error-case curls).
+Tests need the native modules (MapLibre Native, better-sqlite3), which may not load on the host — notably on Windows. Run them in the built image instead: mount `tests/` (and a fresh `dist/`) into `selfmaps-api`, start Xvfb, then `node --test tests/unit/*.test.js tests/integration/*.test.js`. The public API is documented in `docs/API.md`; keep it in sync with behavior changes.
 
 ## Architecture
 
-Request flow through `src/index.ts` (`GET /static/{overlays}/{position}/{size}`):
+Request flow through `src/index.ts` `handleStatic`, shared by two routes: `GET /static/{overlays}/{position}/{size}` (default style) and the Mapbox-compatible `GET /styles/v1/{username}/{style_id}/static/...` (style picked per request by `style.ts` `resolveStyleName`: `STYLE_ALIASES` → local style file of that name → built-in Mapbox equivalents → default `STYLE`):
 
 1. **Parse** — path split manually on `req.path` (not Express route params) because encoded
    GeoJSON overlays contain characters that would break normal route parsing.
-2. `overlays.ts` `parseOverlays` — parses Mapbox-syntax overlay specs (`pin-`, `url-`, `path-`, `geojson(...)`) into `Overlays { markers, paths, geojson }`. Also extracts Point features out of GeoJSON into markers (simplestyle-spec `marker-color`/`marker-size`/`marker-symbol`).
-3. `camera.ts` `parsePosition` + `resolveCamera` — position segment is `lon,lat,zoom[,bearing[,pitch]]`, `auto` (fit to overlay bounds), or `[w,s,e,n]` bbox. Web Mercator math implemented locally (no turf/mapbox-gl-js dependency).
+2. `overlays.ts` `parseOverlays` — parses Mapbox-syntax overlay specs (`pin-`, `url-`, `path-`, `geojson(...)`) into `Overlays { markers, paths, geojson }`. Also extracts Point features out of GeoJSON into markers (simplestyle-spec `marker-color`/`marker-size`/`marker-symbol`). Pin labels longer than 2 chars that name a Maki icon (`maki.ts`, SVGs from `@mapbox/maki`) become a `symbol` instead of a text label. Structural `( ) , +` may arrive percent-encoded.
+3. `camera.ts` `parsePosition` + `resolveCamera` — position segment is `lon,lat,zoom[,bearing[,pitch]]`, `auto` (fit to overlay bounds), or `[w,s,e,n]` bbox. Web Mercator math implemented locally (no turf/mapbox-gl-js dependency). `parsePadding` handles the CSS-style 1–4 value `?padding=`; uneven padding offsets the fitted camera.
 4. `markers.ts` `buildMarkerImages` — rasterizes pin SVGs (sharp) or fetches remote icon URLs, deduplicated by content-derived id, into raw RGBA buffers for MapLibre's `addImage`.
-5. `style.ts` `buildStyle` — clones the base style JSON from `styles/{STYLE}.json`, swaps in the real tile source (`buildSource`), and appends overlay sources/layers (paths, geojson, marker symbol layers) *above* the base layers so overlays draw on top of labels, matching Mapbox Static Images behavior.
+5. `style.ts` `buildStyle` — clones the base style JSON from `styles/{STYLE}.json`, swaps in the real tile source (`buildSource`), and appends overlay sources/layers (paths, geojson, marker symbol layers) *above* the base layers so overlays draw on top of labels, matching Mapbox Static Images behavior. `?before_layer=` splices them below a named base layer instead.
 6. `render.ts` `renderPng` — acquires a MapLibre Native map instance from a per-pixel-ratio pool (`MapPool`; native maps are expensive/non-reentrant), loads the style, adds marker images, renders raw pixels, encodes PNG via sharp. On error the map instance is marked broken and discarded rather than returned to the pool.
 7. `addAttribution` composites bottom-right attribution text via an SVG overlay unless `?attribution=false`.
 
@@ -53,6 +54,6 @@ Errors throughout use `HttpError(status, message)` (from `overlays.ts`) caught c
 
 ## Config
 
-All runtime config is env-driven through `src/config.ts` (single source of truth for defaults) — see README "Configuration (env)" table for the full var list (`TILES_URL`, `PORT`, `POOL_SIZE`, `MAX_DIM`, `ALLOW_REMOTE_ICONS`, `ATTRIBUTION`, `STYLE`, plus `MAX_MARKERS`/`MAX_GEOJSON_BYTES`/`FETCH_TIMEOUT_MS` not in the table).
+All runtime config is env-driven through `src/config.ts` (single source of truth for defaults) — see README "Configuration (env)" table for the full var list (`TILES_URL`, `PORT`, `POOL_SIZE`, `MAX_DIM`, `ALLOW_REMOTE_ICONS`, `ATTRIBUTION`, `STYLE`, `STYLE_ALIASES`, `MAX_MARKERS`, `MAX_GEOJSON_BYTES`, `FETCH_TIMEOUT_MS`).
 
 Custom styles must keep the vector source named `openmaptiles` and glyphs pointed at `local://fonts/{fontstack}/{range}.pbf` (see `style.ts` `buildSource`/`loadBaseStyle`).

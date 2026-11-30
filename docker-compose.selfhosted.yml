@@ -15,6 +15,8 @@ services:
       POOL_SIZE: ${POOL_SIZE:-4}
       MAX_DIM: ${MAX_DIM:-2048}
       ALLOW_REMOTE_ICONS: ${ALLOW_REMOTE_ICONS:-false}
+      STYLE: ${STYLE:-basic}
+      STYLE_ALIASES: ${STYLE_ALIASES:-}
     volumes:
       - ./data:/data:ro
     restart: unless-stopped

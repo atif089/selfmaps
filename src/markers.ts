@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import { config } from './config';
+import { MAKI_SIZE, makiPaths } from './maki';
 import { HttpError, Marker, MarkerSize } from './overlays';
 
 export interface MarkerImage {
@@ -26,9 +27,19 @@ function isDark(hex: string): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b < 150;
 }
 
-function pinSvg(color: string, label: string | undefined, w: number, h: number): string {
+function pinSvg(
+  color: string,
+  label: string | undefined,
+  symbol: string | undefined,
+  w: number,
+  h: number
+): string {
   const fg = isDark(color) ? '#ffffff' : '#404040';
-  const inner = label
+  const icon = symbol ? makiPaths(symbol) : null;
+  const off = 13.5 - MAKI_SIZE / 2; // center the 15x15 icon in the pin head
+  const inner = icon
+    ? `<g transform="translate(${off} ${off})" fill="${fg}">${icon.map((d) => `<path d="${d}"/>`).join('')}</g>`
+    : label
     ? `<text x="13.5" y="17.5" font-family="DejaVu Sans, sans-serif" font-size="11" font-weight="bold" text-anchor="middle" fill="${fg}">${escapeXml(label)}</text>`
     : `<circle cx="13.5" cy="13.5" r="4.5" fill="${fg}" fill-opacity="0.9"/>`;
   return (
@@ -79,7 +90,7 @@ export async function buildMarkerImages(
   const idFor = (m: Marker): string =>
     m.kind === 'icon'
       ? `icon-${Buffer.from(m.iconUrl!).toString('base64url').slice(0, 48)}`
-      : `pin-${m.size}-${m.color.slice(1)}-${m.label ?? ''}`;
+      : `pin-${m.size}-${m.color.slice(1)}-${m.symbol ? `maki:${m.symbol}` : m.label ?? ''}`;
 
   for (const m of markers) {
     const id = idFor(m);
@@ -91,7 +102,7 @@ export async function buildMarkerImages(
       const scale = SCALES[m.size];
       const w = Math.round(PIN_W * scale * ratio);
       const h = Math.round(PIN_H * scale * ratio);
-      const data = await rasterize(pinSvg(m.color, m.label, w, h), w, h);
+      const data = await rasterize(pinSvg(m.color, m.label, m.symbol, w, h), w, h);
       images.set(id, { id, data, width: w, height: h, pixelRatio: ratio / 1, anchor: 'bottom' });
     }
   }

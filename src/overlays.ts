@@ -1,10 +1,13 @@
 /**
  * Parses Mapbox Static Images API style overlay specs:
  *   pin-s-a+f00(lon,lat)            small pin, label "a", red
+ *   pin-l-bus+00f(lon,lat)          large pin with the "bus" Maki icon
  *   url-https%3A%2F%2F...(lon,lat)  custom icon image
  *   path-5+f44-0.8+fa0-0.3(<enc>)   encoded polyline, stroke + optional fill
  *   geojson(<urlencoded geojson>)   GeoJSON overlay (simplestyle-spec aware)
  */
+
+import { hasMakiIcon } from './maki';
 
 export type MarkerSize = 's' | 'm' | 'l';
 
@@ -15,6 +18,8 @@ export interface Marker {
   color: string;
   size: MarkerSize;
   label?: string;
+  /** Maki icon name drawn inside the pin instead of a text label. */
+  symbol?: string;
   iconUrl?: string;
 }
 
@@ -41,6 +46,28 @@ export class HttpError extends Error {
   constructor(public status: number, message: string) {
     super(message);
   }
+}
+
+/** decodeURIComponent that reports malformed escapes as a 422 instead of a 500. */
+export function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    throw new HttpError(422, `Malformed percent-encoding: ${s.slice(0, 80)}`);
+  }
+}
+
+/**
+ * Mapbox pin labels are a letter, a number 0-99, or a Maki icon name. Anything
+ * longer than two characters that names a Maki icon becomes a symbol;
+ * everything else is a text label truncated to two characters.
+ */
+export function labelOrSymbol(raw: string | undefined): { label?: string; symbol?: string } {
+  const s = (raw ?? '').trim();
+  if (!s) return {};
+  const name = s.toLowerCase();
+  if (s.length > 2 && hasMakiIcon(name)) return { symbol: name };
+  return { label: s.slice(0, 2).toUpperCase() };
 }
 
 /** Decodes a Google encoded polyline (precision 5) into [lon, lat] pairs. */
@@ -100,7 +127,7 @@ function splitTopLevel(s: string): string[] {
 }
 
 function parseLonLat(args: string, context: string): [number, number] {
-  const parts = args.split(',').map(Number);
+  const parts = safeDecode(args).split(',').map(Number);
   if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))) {
     throw new HttpError(422, `Invalid coordinates in overlay: ${context}`);
   }
@@ -112,23 +139,24 @@ function parseLonLat(args: string, context: string): [number, number] {
 }
 
 function parsePin(head: string, args: string): Marker {
-  // pin-{size}[-{label}][+{color}]
+  // pin-{size}[-{label|maki-icon}][+{color}]
   const m = head.match(/^pin-([sml])(?:-([^+]+))?(?:\+([0-9a-fA-F]{3,8}))?$/);
   if (!m) throw new HttpError(422, `Invalid marker spec: ${head}`);
   const [lon, lat] = parseLonLat(args, head);
-  const label = m[2] ? decodeURIComponent(m[2]).slice(0, 2).toUpperCase() : undefined;
+  const { label, symbol } = labelOrSymbol(m[2] ? safeDecode(m[2]) : undefined);
   return {
     lon,
     lat,
     kind: 'pin',
     size: m[1] as MarkerSize,
     label,
+    ...(symbol ? { symbol } : {}),
     color: normalizeColor(m[3], '#7e7e7e'),
   };
 }
 
 function parseUrlMarker(head: string, args: string): Marker {
-  const url = decodeURIComponent(head.slice('url-'.length));
+  const url = safeDecode(head.slice('url-'.length));
   if (!/^https?:\/\//.test(url)) {
     throw new HttpError(422, `Marker icon URL must be http(s): ${url}`);
   }
@@ -142,7 +170,7 @@ function parsePath(head: string, args: string): PathOverlay {
     /^path(?:-(\d*\.?\d+))?(?:\+([0-9a-fA-F]{3,8})(?:-(\d*\.?\d+))?)?(?:\+([0-9a-fA-F]{3,8})(?:-(\d*\.?\d+))?)?$/
   );
   if (!m) throw new HttpError(422, `Invalid path spec: ${head}`);
-  const coords = decodePolyline(decodeURIComponent(args));
+  const coords = decodePolyline(safeDecode(args));
   if (coords.length < 2) throw new HttpError(422, 'Path polyline must contain at least 2 points');
   if (coords.length > 25000) throw new HttpError(422, 'Path polyline too long');
   return {
@@ -156,7 +184,12 @@ function parsePath(head: string, args: string): PathOverlay {
 }
 
 function parseGeoJson(args: string, maxBytes: number): GeoJsonOverlay {
-  const raw = decodeURIComponent(args);
+  let raw: string;
+  try {
+    raw = decodeURIComponent(args);
+  } catch {
+    raw = args; // already-decoded JSON containing a literal "%"
+  }
   if (Buffer.byteLength(raw) > maxBytes) {
     throw new HttpError(422, `GeoJSON overlay exceeds ${maxBytes} bytes`);
   }
@@ -194,13 +227,17 @@ function extractGeoJsonPoints(overlay: GeoJsonOverlay, markers: Marker[]): void 
       const sizeRaw = String(p['marker-size'] ?? 'm');
       const size: MarkerSize = sizeRaw === 'small' || sizeRaw === 's' ? 's'
         : sizeRaw === 'large' || sizeRaw === 'l' ? 'l' : 'm';
+      const { label, symbol } = labelOrSymbol(
+        p['marker-symbol'] != null ? String(p['marker-symbol']) : undefined
+      );
       markers.push({
         lon,
         lat,
         kind: 'pin',
         size,
         color: normalizeColor(p['marker-color'] as string | undefined, '#7e7e7e'),
-        label: p['marker-symbol'] != null ? String(p['marker-symbol']).slice(0, 2).toUpperCase() : undefined,
+        label,
+        ...(symbol ? { symbol } : {}),
       });
     } else {
       rest.push(f);
@@ -215,6 +252,14 @@ export function parseOverlays(
 ): Overlays {
   const overlays: Overlays = { markers: [], paths: [], geojson: [] };
   if (!spec) return overlays;
+
+  // URL builders often percent-encode the structural characters too. JS
+  // encodeURIComponent leaves "(" and ")" alone but escapes "," and "+";
+  // stricter encoders escape everything. With no literal "(" left, undo one
+  // whole level of encoding; otherwise restore just "," and "+". Payloads
+  // are still decoded per overlay below, so this never double-decodes.
+  if (!spec.includes('(')) spec = safeDecode(spec);
+  else spec = spec.replace(/%2C/gi, ',').replace(/%2B/gi, '+');
 
   for (const item of splitTopLevel(spec)) {
     const open = item.indexOf('(');

@@ -13,6 +13,52 @@ export interface CameraSpec {
   bbox?: [number, number, number, number];
 }
 
+/** Per-side padding in CSS px, used when fitting to bounds. */
+export interface Padding {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export const DEFAULT_PADDING = 64;
+const MIN_FIT_PX = 16; // always leave at least this much room for the content
+
+/**
+ * Parses the `padding` query value. Like CSS (and the Mapbox Static Images
+ * API) it takes 1-4 comma-separated values: all sides | vertical,horizontal |
+ * top,horizontal,bottom | top,right,bottom,left. Oversized padding is scaled
+ * down per axis so some drawable area always remains.
+ */
+export function parsePadding(raw: string | undefined, width: number, height: number): Padding {
+  let vals = [DEFAULT_PADDING];
+  if (raw !== undefined && raw !== '') {
+    vals = raw.split(',').map((v) => (v.trim() === '' ? NaN : Number(v)));
+    if (vals.length > 4 || vals.some((n) => !Number.isFinite(n) || n < 0)) {
+      throw new HttpError(
+        422,
+        `Invalid padding "${raw}". Expected 1 to 4 comma-separated non-negative numbers`
+      );
+    }
+  }
+  const [a, b = a, c = a, d = b] = vals;
+  const pad: Padding = { top: a, right: b, bottom: c, left: d };
+
+  const maxV = Math.max(0, height - MIN_FIT_PX);
+  const maxH = Math.max(0, width - MIN_FIT_PX);
+  const v = pad.top + pad.bottom;
+  const h = pad.left + pad.right;
+  if (v > maxV) {
+    pad.top *= maxV / v;
+    pad.bottom *= maxV / v;
+  }
+  if (h > maxH) {
+    pad.left *= maxH / h;
+    pad.right *= maxH / h;
+  }
+  return pad;
+}
+
 const TILE = 512; // MapLibre world size at zoom 0
 
 const lon2x = (lon: number) => (lon + 180) / 360;
@@ -94,13 +140,17 @@ export function fitBounds(
   bbox: [number, number, number, number],
   width: number,
   height: number,
-  padding: number
+  padding: number | Padding
 ): Camera {
+  const pad: Padding =
+    typeof padding === 'number'
+      ? { top: padding, right: padding, bottom: padding, left: padding }
+      : padding;
   const [w, s, e, n] = bbox;
   const dx = Math.abs(lon2x(e) - lon2x(w));
   const dy = Math.abs(lat2y(s) - lat2y(n));
-  const pw = Math.max(width - 2 * padding, 16);
-  const ph = Math.max(height - 2 * padding, 16);
+  const pw = Math.max(width - pad.left - pad.right, MIN_FIT_PX);
+  const ph = Math.max(height - pad.top - pad.bottom, MIN_FIT_PX);
 
   let zoom: number;
   if (dx < 1e-9 && dy < 1e-9) {
@@ -111,11 +161,15 @@ export function fitBounds(
       Math.log2(ph / (Math.max(dy, 1e-9) * TILE))
     );
   }
-  const cx = (lon2x(w) + lon2x(e)) / 2;
-  const cy = (lat2y(s) + lat2y(n)) / 2;
+  zoom = clamp(zoom, 0, 18);
+  // Uneven padding shifts the content away from the image center, so move
+  // the camera the opposite way by half the difference (in world units).
+  const worldPx = TILE * Math.pow(2, zoom);
+  const cx = (lon2x(w) + lon2x(e)) / 2 - (pad.left - pad.right) / 2 / worldPx;
+  const cy = (lat2y(s) + lat2y(n)) / 2 - (pad.top - pad.bottom) / 2 / worldPx;
   return {
-    center: [x2lon(cx), y2lat(cy)],
-    zoom: clamp(zoom, 0, 18),
+    center: [x2lon(cx), y2lat(clamp(cy, 0, 1))],
+    zoom,
     bearing: 0,
     pitch: 0,
   };
@@ -126,7 +180,7 @@ export function resolveCamera(
   overlays: Overlays,
   width: number,
   height: number,
-  padding: number
+  padding: number | Padding
 ): Camera {
   if (spec.mode === 'explicit') return spec.camera!;
   if (spec.mode === 'bbox') return fitBounds(spec.bbox!, width, height, padding);
