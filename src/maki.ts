@@ -20,12 +20,12 @@ function dir(): string | null {
   return iconsDir;
 }
 
-const cache = new Map<string, string[] | null>();
+const cache = new Map<string, string[]>();
 
 /** Returns the SVG path data of a Maki icon, or null when there is no such icon. */
 export function makiPaths(name: string): string[] | null {
   const cached = cache.get(name);
-  if (cached !== undefined) return cached;
+  if (cached) return cached;
 
   let paths: string[] | null = null;
   const base = dir();
@@ -38,7 +38,9 @@ export function makiPaths(name: string): string[] | null {
       /* no such icon */
     }
   }
-  cache.set(name, paths);
+  // Only real icons are remembered: unknown names come from request input
+  // and would otherwise grow this map without bound.
+  if (paths) cache.set(name, paths);
   return paths;
 }
 

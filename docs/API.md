@@ -42,8 +42,8 @@ Check it is up, and which tile mode it is in:
 
 ```bash
 curl http://localhost:8080/health
-# {"status":"ok","mode":"remote tiles"}            Mode A
-# {"status":"ok","mode":"self-hosted (mbtiles)"}   Mode B
+# {"status":"ok","mode":"remote tiles", ...}            Mode A
+# {"status":"ok","mode":"self-hosted (mbtiles)", ...}   Mode B
 ```
 
 Running outside Docker is possible but not packaged. The MapLibre Native
@@ -55,7 +55,7 @@ are the reference for that setup.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /health` | Liveness check and tile mode |
+| `GET /health` | Liveness check, tile mode and live load figures (see [Running lean](#running-lean)) |
 | `GET /static/{overlays}/{position}/{size}` | Render a map with overlays |
 | `GET /static/{position}/{size}` | Render a map without overlays |
 | `GET /styles/v1/{username}/{style_id}/static/{overlays}/{position}/{size}` | Same, at the Mapbox Static Images path, with the style chosen per request |
@@ -214,8 +214,9 @@ The output is always PNG. Errors return JSON in the Mapbox shape,
 |---|---|
 | `403` | A `url-` icon was requested while `ALLOW_REMOTE_ICONS=false` |
 | `404` | Unknown route, or the path does not have a position and a size |
-| `422` | Invalid size, position, padding, pin style, overlay syntax, coordinates out of range, malformed percent-encoding, `auto` without overlays, too many markers, oversized GeoJSON, or an icon that could not be fetched |
+| `422` | Image over `MAX_PIXELS`, invalid size, position, padding, pin style, overlay syntax, coordinates out of range, malformed percent-encoding, `auto` without overlays, too many markers, oversized GeoJSON, or an icon that could not be fetched |
 | `500` | Rendering failed, for example the tile source is unreachable |
+| `503` | The server is at capacity: every renderer is busy and the wait queue is full, or the request waited longer than `QUEUE_TIMEOUT_MS`. Sent with `Retry-After: 5`; the request did no work and is safe to retry |
 
 A request for an area your tiles do not cover is not an error: it returns a
 valid, mostly empty image. Check `/health` and the extent of your MBTiles
@@ -299,13 +300,70 @@ All settings are environment variables.
 | `STYLE` | `basic` | Default style, a file name in `styles/` (`basic`, `dark`, `alt`) |
 | `PIN_STYLE` | `default` | Default pin look, `default` or `classic`; a request can override it with `pin_style` |
 | `STYLE_ALIASES` | empty | Mapbox style mappings: `username/style_id=local` pairs, comma-separated |
-| `POOL_SIZE` | `4` | Renderers kept per pixel ratio; also the number of concurrent renders, further requests queue |
+| `POOL_SIZE` | `4` | Requests rendered at the same time, and the most native map renderers alive (1x and `@2x` share them) |
+| `MAX_QUEUE` | `64` | Requests allowed to wait for a free renderer. Beyond this they get a `503`. `0` means never queue |
+| `QUEUE_TIMEOUT_MS` | `30000` | Longest a request may wait in the queue before it gets a `503` |
+| `CACHE_MAX_MB` | `64` | Memory budget of the remote tile cache (Mode A). `0` turns the cache off |
+| `MAP_MAX_RENDERS` | `0` | Discard a renderer after this many renders so the memory it accumulated is freed. `0` keeps renderers for the life of the process |
 | `MAX_DIM` | `2048` | Maximum width and height in CSS pixels |
+| `MAX_PIXELS` | `0` | Maximum output pixels, counted as width × height × ratio². `0` means only `MAX_DIM` applies |
 | `MAX_MARKERS` | `100` | Maximum markers per request |
 | `MAX_GEOJSON_BYTES` | `262144` | Maximum decoded size of one GeoJSON overlay |
 | `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` markers. The self-hosted compose file sets this to `false` |
 | `FETCH_TIMEOUT_MS` | `15000` | Timeout for tile and icon downloads |
 | `ATTRIBUTION` | `© OpenStreetMap contributors` | Attribution text; empty disables it for every request |
+
+## Running lean
+
+Out of the box the service favors speed. Renderers stay warm, tiles are
+cached, and memory settles wherever the workload pushes it. To run in a
+small, fixed footprint instead, bound each of the things that use memory:
+
+| Setting | Lean value | What it bounds | What it costs |
+|---|---|---|---|
+| `POOL_SIZE` | `1` | Renders in progress, and native maps alive | Requests are served one at a time |
+| `MAX_QUEUE` | `16` | Requests held while waiting | Bursts beyond it are refused with `503` |
+| `CACHE_MAX_MB` | `0` | Cached tiles | Mode A refetches the TileJSON and tiles on every render |
+| `MAP_MAX_RENDERS` | `1` | Memory a renderer accumulates across renders | A renderer is created for each request |
+| `MAX_PIXELS` | optional | Size of one render (a 2048x2048`@2x` image is 64 MB of raw pixels) | Large images are refused with `422` |
+| container memory limit | `512m` | Everything, as a backstop | The container is killed and restarted if it is ever exceeded |
+
+`docker-compose.lean.yml` applies these as an override on either compose file:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.lean.yml up -d --build
+```
+
+Without compose, pass the same settings to `docker run` with
+`--memory=512m -e POOL_SIZE=1 -e MAX_QUEUE=16 -e CACHE_MAX_MB=0 -e MAP_MAX_RENDERS=1 -e MALLOC_ARENA_MAX=2`.
+
+Measured in Mode A on 300 mixed requests sent 8 at a time (one in ten at
+2048x2048`@2x`):
+
+| | Default settings | Lean settings, 512 MB limit |
+|---|---|---|
+| Memory after the run | about 930 MB | about 310 MB |
+| Failed or refused requests | 0 | 0 |
+| Small render (600x400), same view repeated | about 130 ms | about 260 ms |
+
+Most of the memory belongs to native code (MapLibre Native, the software GL
+renderer, the PNG encoder), which the process cannot cap from the inside.
+The settings bound it by design and the container limit is the guarantee, so
+keep `restart: unless-stopped` (both compose files set it). Memory is not
+perfectly flat in lean mode: it drifted from 250 MB to 310 MB over the run.
+
+`/health` reports the live figures, which is what to watch when tuning:
+
+```json
+{
+  "status": "ok",
+  "mode": "remote tiles",
+  "renders": { "active": 1, "queued": 3, "limit": 1, "queueLimit": 16 },
+  "maps": 1,
+  "cache": { "entries": 0, "bytes": 0, "limitBytes": 0 },
+  "memory": { "rssBytes": 272097280 }
+}
+```
 
 ## Limits and security notes
 

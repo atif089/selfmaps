@@ -17,17 +17,11 @@ function loadBaseStyle(name: string): any {
   return structuredClone(base);
 }
 
-const existsCache = new Map<string, boolean>();
-
 /** True when `styles/{name}.json` exists. Names are restricted to a safe charset. */
 export function styleExists(name: string): boolean {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
-  let ok = existsCache.get(name);
-  if (ok === undefined) {
-    ok = fs.existsSync(stylePath(name));
-    existsCache.set(name, ok);
-  }
-  return ok;
+  // Not cached: names come from request input, and a stat is cheap.
+  return baseStyleCache.has(name) || fs.existsSync(stylePath(name));
 }
 
 /** Nearest local equivalent of Mapbox's own styles (version suffix ignored). */

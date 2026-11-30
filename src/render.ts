@@ -2,6 +2,7 @@ import mbgl from '@maplibre/maplibre-gl-native';
 import sharp from 'sharp';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ByteLru, readCapped } from './cache';
 import { Camera } from './camera';
 import { config } from './config';
 import { MBTiles } from './mbtiles';
@@ -15,30 +16,17 @@ export const mbtiles: MBTiles | null = config.tilesUrl.startsWith('mbtiles://')
   ? new MBTiles(config.tilesUrl.replace('mbtiles://', ''))
   : null;
 
+// libvips keeps its own operation cache; every input here is a one-off
+// buffer, so it would only hold memory.
+sharp.cache(false);
+
 // ---------------------------------------------------------------------------
-// Small LRU for remote resources (tiles, TileJSON) — avoids refetching on
-// every render since MapLibre Native keeps no cache of its own here.
+// LRU for remote resources (tiles, TileJSON), bounded by CACHE_MAX_MB —
+// avoids refetching on every render since MapLibre Native keeps no cache of
+// its own here. A budget of 0 turns it off.
 // ---------------------------------------------------------------------------
 
-const CACHE_MAX = 500;
-const remoteCache = new Map<string, Buffer>();
-
-function cacheGet(url: string): Buffer | undefined {
-  const hit = remoteCache.get(url);
-  if (hit) {
-    remoteCache.delete(url);
-    remoteCache.set(url, hit); // refresh recency
-  }
-  return hit;
-}
-
-function cachePut(url: string, data: Buffer): void {
-  if (remoteCache.size >= CACHE_MAX) {
-    const oldest = remoteCache.keys().next().value;
-    if (oldest !== undefined) remoteCache.delete(oldest);
-  }
-  remoteCache.set(url, data);
-}
+const remoteCache = new ByteLru(config.cacheMaxBytes);
 
 // ---------------------------------------------------------------------------
 // Resource loader: every URL MapLibre Native needs goes through here.
@@ -88,7 +76,7 @@ function requestHandler(
   }
 
   if (/^https?:\/\//.test(url)) {
-    const cached = cacheGet(url);
+    const cached = remoteCache.get(url);
     if (cached) return callback(undefined, { data: cached });
     fetch(url, {
       signal: AbortSignal.timeout(config.fetchTimeoutMs),
@@ -101,8 +89,11 @@ function requestHandler(
         if (!res.ok) {
           return callback(new Error(`Upstream ${url} returned HTTP ${res.status}`));
         }
-        const data = Buffer.from(await res.arrayBuffer());
-        cachePut(url, data);
+        const data = await readCapped(res, config.remoteTileMaxBytes);
+        if (!data) {
+          return callback(new Error(`Upstream ${url} exceeds ${config.remoteTileMaxBytes} bytes`));
+        }
+        remoteCache.set(url, data);
         callback(undefined, { data });
       })
       .catch((e) => callback(e));
@@ -114,57 +105,78 @@ function requestHandler(
 
 // ---------------------------------------------------------------------------
 // Map pool — native maps are expensive to create and not reentrant, so keep
-// a bounded pool per pixel ratio and queue excess requests.
+// a bounded pool and queue excess requests. The bound is on all instances
+// together: a map's pixel ratio is fixed at construction, so when the pool is
+// full an idle map of the other ratio is discarded to make room.
 // ---------------------------------------------------------------------------
 
+interface PooledMap {
+  map: mbgl.Map;
+  ratio: number;
+  renders: number;
+}
+
 class MapPool {
-  private idle: mbgl.Map[] = [];
+  private idle: PooledMap[] = [];
   private total = 0;
-  private waiters: Array<(m: mbgl.Map) => void> = [];
+  private waiters: Array<{ ratio: number; resolve: (m: PooledMap) => void }> = [];
 
-  constructor(private ratio: number, private max: number) {}
+  constructor(private max: number, private maxRenders: number) {}
 
-  async acquire(): Promise<mbgl.Map> {
-    const existing = this.idle.pop();
-    if (existing) return existing;
-    if (this.total < this.max) {
-      this.total++;
-      return new mbgl.Map({ request: requestHandler, ratio: this.ratio });
-    }
-    return new Promise((resolve) => this.waiters.push(resolve));
+  get stats(): { maps: number; idle: number } {
+    return { maps: this.total, idle: this.idle.length };
   }
 
-  release(map: mbgl.Map, broken: boolean): void {
-    if (broken) {
-      try {
-        map.release();
-      } catch {
-        /* already gone */
-      }
-      this.total--;
-      // Replace eagerly if someone is waiting.
-      const waiter = this.waiters.shift();
-      if (waiter) {
-        this.total++;
-        waiter(new mbgl.Map({ request: requestHandler, ratio: this.ratio }));
-      }
-      return;
+  private create(ratio: number): PooledMap {
+    return { map: new mbgl.Map({ request: requestHandler, ratio }), ratio, renders: 0 };
+  }
+
+  private destroy(entry: PooledMap): void {
+    try {
+      entry.map.release();
+    } catch {
+      /* already gone */
     }
+  }
+
+  async acquire(ratio: number): Promise<PooledMap> {
+    const i = this.idle.findIndex((e) => e.ratio === ratio);
+    if (i >= 0) return this.idle.splice(i, 1)[0];
+    if (this.total < this.max) {
+      this.total++;
+      return this.create(ratio);
+    }
+    const other = this.idle.shift();
+    if (other) {
+      this.destroy(other);
+      return this.create(ratio);
+    }
+    return new Promise((resolve) => this.waiters.push({ ratio, resolve }));
+  }
+
+  release(entry: PooledMap, broken: boolean): void {
+    entry.renders++;
+    const retire = broken || (this.maxRenders > 0 && entry.renders >= this.maxRenders);
     const waiter = this.waiters.shift();
-    if (waiter) waiter(map);
-    else this.idle.push(map);
+    if (waiter) {
+      if (!retire && waiter.ratio === entry.ratio) return waiter.resolve(entry);
+      this.destroy(entry);
+      return waiter.resolve(this.create(waiter.ratio));
+    }
+    if (retire) {
+      this.destroy(entry);
+      this.total--;
+    } else {
+      this.idle.push(entry);
+    }
   }
 }
 
-const pools = new Map<number, MapPool>();
+const pool = new MapPool(config.poolSize, config.mapMaxRenders);
 
-function poolFor(ratio: number): MapPool {
-  let p = pools.get(ratio);
-  if (!p) {
-    p = new MapPool(ratio, config.poolSize);
-    pools.set(ratio, p);
-  }
-  return p;
+/** Live numbers for /health. */
+export function renderStats(): { maps: number; idle: number; cacheEntries: number; cacheBytes: number } {
+  return { ...pool.stats, cacheEntries: remoteCache.entries, cacheBytes: remoteCache.bytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -178,11 +190,13 @@ export interface RenderJob {
   height: number;
   ratio: number; // 1 | 2
   images: MarkerImage[];
+  /** Draw the attribution text bottom-right (default true). */
+  attribution?: boolean;
 }
 
 export async function renderPng(job: RenderJob): Promise<Buffer> {
-  const pool = poolFor(job.ratio);
-  const map = await pool.acquire();
+  const entry = await pool.acquire(job.ratio);
+  const { map } = entry;
   let broken = false;
   const added: string[] = [];
 
@@ -221,33 +235,34 @@ export async function renderPng(job: RenderJob): Promise<Buffer> {
 
     const pw = job.width * job.ratio;
     const ph = job.height * job.ratio;
-    return sharp(raw, { raw: { width: pw, height: ph, channels: 4 } })
-      .png()
-      .toBuffer();
+    // One pipeline from raw pixels to PNG: compositing the attribution here
+    // avoids decoding and re-encoding the finished image a second time.
+    let img = sharp(raw, { raw: { width: pw, height: ph, channels: 4 } });
+    const label = job.attribution === false ? null : attributionSvg(job.ratio, pw, ph);
+    if (label) img = img.composite([{ input: label, gravity: 'southeast' }]);
+    return await img.png().toBuffer();
   } catch (e) {
     broken = true;
     throw e;
   } finally {
-    pool.release(map, broken);
+    pool.release(entry, broken);
   }
 }
 
-/** Composites attribution text into the bottom-right corner. */
-export async function addAttribution(png: Buffer, ratio: number): Promise<Buffer> {
+/** Attribution label as an SVG, or null when disabled or larger than the image. */
+function attributionSvg(ratio: number, maxW: number, maxH: number): Buffer | null {
   const text = config.attribution;
-  if (!text) return png;
+  if (!text) return null;
   const fs1 = 10 * ratio;
   const padX = 4 * ratio;
   const w = Math.ceil(text.length * fs1 * 0.56) + padX * 2;
   const h = fs1 + 6 * ratio;
-  const svg =
+  if (w > maxW || h > maxH) return null;
+  return Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">` +
-    `<rect width="${w}" height="${h}" fill="#ffffff" fill-opacity="0.6"/>` +
-    `<text x="${padX}" y="${fs1 + 1 * ratio}" font-family="DejaVu Sans, sans-serif" font-size="${fs1}" fill="#333333">` +
-    text.replace(/&/g, '&amp;').replace(/</g, '&lt;') +
-    `</text></svg>`;
-  return sharp(png)
-    .composite([{ input: Buffer.from(svg), gravity: 'southeast' }])
-    .png()
-    .toBuffer();
+      `<rect width="${w}" height="${h}" fill="#ffffff" fill-opacity="0.6"/>` +
+      `<text x="${padX}" y="${fs1 + 1 * ratio}" font-family="DejaVu Sans, sans-serif" font-size="${fs1}" fill="#333333">` +
+      text.replace(/&/g, '&amp;').replace(/</g, '&lt;') +
+      `</text></svg>`
+  );
 }

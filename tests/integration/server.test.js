@@ -70,7 +70,80 @@ test('/health reports self-hosted mbtiles mode', async () => {
   const res = await fetch(`${server.base}/health`);
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.deepEqual(body, { status: 'ok', mode: 'self-hosted (mbtiles)' });
+  assert.equal(body.status, 'ok');
+  assert.equal(body.mode, 'self-hosted (mbtiles)');
+  assert.deepEqual(body.renders, { active: 0, queued: 0, limit: 4, queueLimit: 64 });
+  assert.equal(typeof body.maps, 'number');
+  assert.equal(body.cache.limitBytes, 64 * 1024 * 1024);
+  assert.ok(body.memory.rssBytes > 0);
+});
+
+// --- lean / predictable operation -----------------------------------------
+
+test('MAX_PIXELS rejects images over the pixel budget, counting @2x', async (t) => {
+  const s = await spawnServer({ MAX_PIXELS: '100000' });
+  t.after(() => s.stop());
+  assert.equal((await fetch(`${s.base}/static/${MONACO}/300x200`)).status, 200); // 60k px
+  const big = await fetch(`${s.base}/static/${MONACO}/300x200@2x`); // 240k px
+  assert.equal(big.status, 422);
+  assert.match((await big.json()).message, /exceeds the limit of 100000/);
+});
+
+test('POOL_SIZE=1 with MAX_QUEUE=0 sheds concurrent requests with 503 + Retry-After', async (t) => {
+  const s = await spawnServer({ POOL_SIZE: '1', MAX_QUEUE: '0' });
+  t.after(() => s.stop());
+  const url = `${s.base}/static/${MONACO}/800x800@2x`;
+  const all = await Promise.all(Array.from({ length: 6 }, () => fetch(url)));
+  const ok = all.filter((r) => r.status === 200);
+  const shed = all.filter((r) => r.status === 503);
+  assert.equal(ok.length + shed.length, 6);
+  assert.ok(ok.length >= 1, 'at least one request renders');
+  assert.ok(shed.length >= 1, 'at least one request is shed');
+  assert.equal(shed[0].headers.get('retry-after'), '5');
+  assert.match((await shed[0].json()).message, /capacity/);
+  await Promise.all(all.map((r) => r.arrayBuffer().catch(() => {})));
+  // The server recovers as soon as the slot frees up.
+  assert.equal((await fetch(url)).status, 200);
+  const health = await (await fetch(`${s.base}/health`)).json();
+  assert.deepEqual(health.renders, { active: 0, queued: 0, limit: 1, queueLimit: 0 });
+});
+
+test('a queued request waits its turn and gets a 503 after QUEUE_TIMEOUT_MS', async (t) => {
+  const s = await spawnServer({ POOL_SIZE: '1', MAX_QUEUE: '8', QUEUE_TIMEOUT_MS: '1' });
+  t.after(() => s.stop());
+  const url = `${s.base}/static/${MONACO}/800x800@2x`;
+  const all = await Promise.all(Array.from({ length: 4 }, () => fetch(url)));
+  const statuses = all.map((r) => r.status).sort();
+  assert.equal(statuses[0], 200);
+  assert.ok(statuses.includes(503));
+  const timedOut = all.find((r) => r.status === 503);
+  assert.match((await timedOut.json()).message, /Timed out/);
+});
+
+test('queued requests all render when the queue is long enough', async (t) => {
+  const s = await spawnServer({ POOL_SIZE: '1', MAX_QUEUE: '8' });
+  t.after(() => s.stop());
+  const urls = Array.from({ length: 6 }, (_, i) =>
+    `${s.base}/static/${MONACO}/200x150${i % 2 ? '@2x' : ''}`);
+  const all = await Promise.all(urls.map((u) => fetch(u)));
+  assert.deepEqual(all.map((r) => r.status), [200, 200, 200, 200, 200, 200]);
+  // 1x and @2x share the single slot, so only one native map is ever alive.
+  const health = await (await fetch(`${s.base}/health`)).json();
+  assert.equal(health.maps, 1);
+});
+
+test('MAP_MAX_RENDERS=1 recycles the map and still renders identical images', async (t) => {
+  const s = await spawnServer({ POOL_SIZE: '1', MAP_MAX_RENDERS: '1', CACHE_MAX_MB: '0' });
+  t.after(() => s.stop());
+  const url = `/static/pin-l(7.4246,43.7384)/${MONACO}/300x200`;
+  const a = await png(`${s.base}${url}`);
+  const b = await png(`${s.base}${url}`);
+  const c = await png(`${s.base}${url}`);
+  assert.ok(a.equals(b) && b.equals(c));
+  assert.ok(a.equals(await png(`${server.base}${url}`)), 'same image as a pooled server');
+  const health = await (await fetch(`${s.base}/health`)).json();
+  assert.equal(health.maps, 0);
+  assert.equal(health.cache.limitBytes, 0);
 });
 
 test('renders a basic PNG at a real Monaco location', async () => {

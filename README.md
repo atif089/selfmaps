@@ -318,8 +318,13 @@ into `src/config.ts`:
 |---|---|---|
 | `TILES_URL` | `https://tiles.openfreemap.org/planet` | TileJSON URL (Mode A) or `mbtiles:///data/tiles.mbtiles` (Mode B) |
 | `PORT` | `8080` | HTTP port |
-| `POOL_SIZE` | `4` | Pooled native map renderers per pixel ratio |
+| `POOL_SIZE` | `4` | Renders running at once, and native map renderers kept alive |
+| `MAX_QUEUE` | `64` | Requests allowed to wait for a renderer; more get a `503` (`0` = never queue) |
+| `QUEUE_TIMEOUT_MS` | `30000` | Longest a request waits in that queue before a `503` |
+| `CACHE_MAX_MB` | `64` | Memory budget of the remote tile cache (`0` = no cache) |
+| `MAP_MAX_RENDERS` | `0` | Discard a renderer after this many renders to free its memory (`0` = never) |
 | `MAX_DIM` | `2048` | Max width/height (CSS px) |
+| `MAX_PIXELS` | `0` | Max output pixels, width × height × ratio² (`0` = only `MAX_DIM`) |
 | `ALLOW_REMOTE_ICONS` | `true` | Allow `url-` marker icons (SSRF surface — disable on untrusted input) |
 | `ATTRIBUTION` | `© OpenStreetMap contributors` | Bottom-right credit; empty disables |
 | `STYLE` | `basic` | Default style name in `styles/` (ships with `basic`, `dark`, `alt`) |
@@ -328,6 +333,22 @@ into `src/config.ts`:
 | `MAX_MARKERS` | `100` | Max markers per request |
 | `MAX_GEOJSON_BYTES` | `262144` | Max decoded size of one GeoJSON overlay |
 | `FETCH_TIMEOUT_MS` | `15000` | Timeout for tile and icon downloads |
+
+### Running lean
+
+By default the service trades memory for speed: it keeps renderers and tiles
+around, and memory settles wherever the workload pushes it (around 900 MB in
+our soak test). If you would rather have a small, fixed footprint, the lean
+override runs one render at a time with a short queue, no tile cache and a
+fresh renderer per request, inside a 512 MB container limit:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.lean.yml up -d --build
+```
+
+Requests beyond the queue get a `503` with `Retry-After` instead of piling
+up. Renders take roughly twice as long. The numbers and the reasoning are in
+[docs/API.md](docs/API.md#running-lean).
 
 If you want to bring your own map style, drop any OpenMapTiles-schema
 MapLibre style JSON into `styles/`, keep its vector source named

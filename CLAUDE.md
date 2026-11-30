@@ -38,13 +38,13 @@ Request flow through `src/index.ts` `handleStatic`, shared by two routes: `GET /
 3. `camera.ts` `parsePosition` + `resolveCamera` — position segment is `lon,lat,zoom[,bearing[,pitch]]`, `auto` (fit to overlay bounds), or `[w,s,e,n]` bbox. Web Mercator math implemented locally (no turf/mapbox-gl-js dependency). `parsePadding` handles the CSS-style 1–4 value `?padding=`; uneven padding offsets the fitted camera.
 4. `markers.ts` `buildMarkerImages` — rasterizes pin SVGs (sharp) or fetches remote icon URLs, deduplicated by content-derived id, into raw RGBA buffers for MapLibre's `addImage`. Two pin looks (`default`, `classic`) selected by `?pin_style=` / `PIN_STYLE`.
 5. `style.ts` `buildStyle` — clones the base style JSON from `styles/{STYLE}.json`, swaps in the real tile source (`buildSource`), and appends overlay sources/layers (paths, geojson, marker symbol layers) *above* the base layers so overlays draw on top of labels, matching Mapbox Static Images behavior. `?before_layer=` splices them below a named base layer instead.
-6. `render.ts` `renderPng` — acquires a MapLibre Native map instance from a per-pixel-ratio pool (`MapPool`; native maps are expensive/non-reentrant), loads the style, adds marker images, renders raw pixels, encodes PNG via sharp. On error the map instance is marked broken and discarded rather than returned to the pool.
-7. `addAttribution` composites bottom-right attribution text via an SVG overlay unless `?attribution=false`.
+6. `render.ts` `renderPng` — acquires a MapLibre Native map instance from `MapPool` (native maps are expensive/non-reentrant; the pool is bounded across both pixel ratios and can retire a map after `MAP_MAX_RENDERS`), loads the style, adds marker images, renders raw pixels, composites the attribution and encodes PNG via sharp in one pipeline. On error the map instance is marked broken and discarded rather than returned to the pool.
+7. Attribution text is composited bottom-right as an SVG overlay inside `renderPng` (`attributionSvg`) unless `?attribution=false`.
 
 **Resource loading** (`render.ts` `requestHandler`, passed to `mbgl.Map`) is the single place all MapLibre Native resource fetches go through — three schemes:
 - `local://fonts/...` — bundled glyph PBFs, tries each fallback font in a comma-separated fontstack
 - `mbtiles://tiles/{z}/{x}/{y}.pbf` — reads from `MBTiles` (Mode B only), converts XYZ y to TMS
-- `http(s)://` — remote TileJSON/tiles (Mode A), with a small in-process LRU cache (`remoteCache`)
+- `http(s)://` — remote TileJSON/tiles (Mode A), with an in-process LRU cache bounded in bytes (`remoteCache`, `cache.ts` `ByteLru`)
 
 `mbtiles.ts` `MBTiles` is a thin read-only better-sqlite3 wrapper; handles gzip-compressed tile blobs transparently.
 
@@ -54,6 +54,8 @@ Errors throughout use `HttpError(status, message)` (from `overlays.ts`) caught c
 
 ## Config
 
-All runtime config is env-driven through `src/config.ts` (single source of truth for defaults) — see README "Configuration (env)" table for the full var list (`TILES_URL`, `PORT`, `POOL_SIZE`, `MAX_DIM`, `ALLOW_REMOTE_ICONS`, `ATTRIBUTION`, `STYLE`, `STYLE_ALIASES`, `MAX_MARKERS`, `MAX_GEOJSON_BYTES`, `FETCH_TIMEOUT_MS`).
+All runtime config is env-driven through `src/config.ts` (single source of truth for defaults) — see README "Configuration (env)" table for the full var list (`TILES_URL`, `PORT`, `POOL_SIZE`, `MAX_DIM`, `ALLOW_REMOTE_ICONS`, `ATTRIBUTION`, `STYLE`, `STYLE_ALIASES`, `MAX_MARKERS`, `MAX_GEOJSON_BYTES`, `FETCH_TIMEOUT_MS`, and the load limits `MAX_QUEUE`, `QUEUE_TIMEOUT_MS`, `CACHE_MAX_MB`, `MAP_MAX_RENDERS`, `MAX_PIXELS`).
+
+**Load limits**: `limiter.ts` `Limiter` gates the costly part of `handleStatic` (icon downloads, render, encode) to `POOL_SIZE` concurrent requests with a bounded, timed queue; overflow is a 503 with `Retry-After`. `docker-compose.lean.yml` is an override that runs the service in a small fixed footprint (see `docs/API.md` "Running lean").
 
 Custom styles must keep the vector source named `openmaptiles` and glyphs pointed at `local://fonts/{fontstack}/{range}.pbf` (see `style.ts` `buildSource`/`loadBaseStyle`).

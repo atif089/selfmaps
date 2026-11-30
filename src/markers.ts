@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { readCapped } from './cache';
 import { config } from './config';
 import { MAKI_SIZE, makiPaths } from './maki';
 import { HttpError, Marker, MarkerSize } from './overlays';
@@ -107,8 +108,8 @@ async function fetchIcon(url: string, ratio: number): Promise<Omit<MarkerImage, 
     throw new HttpError(422, `Failed to fetch marker icon ${url}: ${e.message}`);
   }
   if (!res.ok) throw new HttpError(422, `Marker icon ${url} returned HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > config.remoteIconMaxBytes) {
+  const buf = await readCapped(res, config.remoteIconMaxBytes);
+  if (!buf) {
     throw new HttpError(422, `Marker icon ${url} exceeds ${config.remoteIconMaxBytes} bytes`);
   }
   const img = sharp(buf, { limitInputPixels: 1024 * 1024 });

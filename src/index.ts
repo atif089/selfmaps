@@ -3,7 +3,8 @@ import { config } from './config';
 import { parsePadding, parsePosition, resolveCamera } from './camera';
 import { PIN_DEFAULT_COLORS, buildMarkerImages, parsePinStyle } from './markers';
 import { HttpError, parseOverlays, safeDecode } from './overlays';
-import { addAttribution, mbtiles, renderPng } from './render';
+import { Limiter } from './limiter';
+import { mbtiles, renderPng, renderStats } from './render';
 import { buildSource, buildStyle, resolveStyleName } from './style';
 
 const app = express();
@@ -11,8 +12,19 @@ app.disable('x-powered-by');
 
 const sourceSpec = buildSource(mbtiles);
 
+/** Bounds how many requests render at once and how many may wait. */
+const limiter = new Limiter(config.poolSize, config.maxQueue, config.queueTimeoutMs);
+
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', mode: mbtiles ? 'self-hosted (mbtiles)' : 'remote tiles' });
+  const { maps, cacheEntries, cacheBytes } = renderStats();
+  res.json({
+    status: 'ok',
+    mode: mbtiles ? 'self-hosted (mbtiles)' : 'remote tiles',
+    renders: limiter.stats,
+    maps,
+    cache: { entries: cacheEntries, bytes: cacheBytes, limitBytes: config.cacheMaxBytes },
+    memory: { rssBytes: process.memoryUsage().rss },
+  });
 });
 
 /** First value of a query parameter as a string (repeated params keep the first). */
@@ -58,6 +70,12 @@ async function handleStatic(
     if (width < 1 || height < 1 || width > config.maxDim || height > config.maxDim) {
       throw new HttpError(422, `Width and height must be between 1 and ${config.maxDim}`);
     }
+    if (config.maxPixels > 0 && width * height * ratio * ratio > config.maxPixels) {
+      throw new HttpError(
+        422,
+        `Image too large: ${width * ratio}x${height * ratio} pixels exceeds the limit of ${config.maxPixels}`
+      );
+    }
 
     const pinStyle = parsePinStyle(queryString(req.query.pin_style), config.pinStyle);
     const overlays = parseOverlays(overlayStr, {
@@ -68,16 +86,26 @@ async function handleStatic(
     const padding = parsePadding(queryString(req.query.padding), width, height);
     const camera = resolveCamera(spec, overlays, width, height, padding);
 
-    const { images, iconIdFor } = await buildMarkerImages(overlays.markers, ratio, pinStyle);
-    const style = buildStyle(sourceSpec, overlays, iconIdFor, {
-      styleName,
-      beforeLayer: queryString(req.query.before_layer),
+    // Everything above is cheap validation. The costly part (icon downloads,
+    // tile loading, rendering, encoding) only runs inside a limiter slot.
+    const png = await limiter.run(async () => {
+      if (req.socket.destroyed) return null; // client gave up while queued
+      const { images, iconIdFor } = await buildMarkerImages(overlays.markers, ratio, pinStyle);
+      const style = buildStyle(sourceSpec, overlays, iconIdFor, {
+        styleName,
+        beforeLayer: queryString(req.query.before_layer),
+      });
+      return renderPng({
+        style,
+        camera,
+        width,
+        height,
+        ratio,
+        images,
+        attribution: req.query.attribution !== 'false',
+      });
     });
-
-    let png = await renderPng({ style, camera, width, height, ratio, images });
-    if (req.query.attribution !== 'false') {
-      png = await addAttribution(png, ratio);
-    }
+    if (!png) return;
 
     res
       .set('Content-Type', 'image/png')
@@ -86,7 +114,8 @@ async function handleStatic(
       .send(png);
   } catch (e: any) {
     const status = e instanceof HttpError ? e.status : 500;
-    if (status >= 500) console.error('render error:', e);
+    if (status === 503) res.set('Retry-After', '5');
+    else if (status >= 500) console.error('render error:', e);
     res.status(status).json({ message: e.message ?? 'Internal error' });
   }
 }
